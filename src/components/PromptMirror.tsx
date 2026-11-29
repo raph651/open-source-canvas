@@ -24,7 +24,7 @@ export function PromptMirror({
               ) : (
                 <span className="prompt-mention-kind">{item.kind === 'video' ? '▶' : '♪'}</span>
               )}
-              <span>{item.label}</span>
+              <span>{part.slice(1)}</span>
             </span>
           </span>
         );

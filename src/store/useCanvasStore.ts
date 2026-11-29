@@ -350,6 +350,54 @@ function withActiveDoc(
   return state.activeId ? withDoc(state, state.activeId, updater) : {};
 }
 
+// Group frames fit their cards the same way everywhere (create, refit, layout):
+// each card's box includes the label drawn above media cards and uses the media's
+// native ratio, never a stale height or an open prompt panel. Padding and gaps are even.
+const GROUP_PAD = 24;
+const CARD_LABEL_ABOVE = 30;
+const GROUP_GAP = 24;
+// Side-by-side cards have no label between them, so give columns the same visual
+// space a row gets from gap + label.
+const GROUP_GAP_X = GROUP_GAP;
+const GROUP_PAD_X = GROUP_PAD;
+
+function cardLabelAbove(node: CanvasNode): number {
+  const kind = node.data.kind;
+  if (kind === 'reference') return CARD_LABEL_ABOVE;
+  if ((kind === 'model' || kind === 'output') && node.data.outputUrl) return CARD_LABEL_ABOVE;
+  return 0;
+}
+
+function cardSize(node: CanvasNode): { w: number; h: number } {
+  const styleWidth =
+    typeof node.style?.width === 'number'
+      ? node.style.width
+      : typeof node.style?.width === 'string'
+        ? Number.parseFloat(node.style.width)
+        : undefined;
+  const w =
+    node.measured?.width ?? node.width ?? (Number.isFinite(styleWidth) ? styleWidth : undefined) ?? 280;
+  const aspect = node.data.mediaAspect;
+  const usesAspect =
+    Boolean(aspect && aspect > 0) &&
+    (node.data.kind === 'reference' || node.data.kind === 'model' || node.data.kind === 'output');
+  return { w, h: usesAspect && aspect ? w / aspect : node.measured?.height ?? node.height ?? 220 };
+}
+
+/** Bounds of a set of cards including their labels, in the coordinates of their positions. */
+function cardsBounds(nodes: CanvasNode[]) {
+  const boxes = nodes.map((node) => {
+    const { w, h } = cardSize(node);
+    return { left: node.position.x, top: node.position.y - cardLabelAbove(node), right: node.position.x + w, bottom: node.position.y + h };
+  });
+  return {
+    minX: Math.min(...boxes.map((box) => box.left)),
+    minTop: Math.min(...boxes.map((box) => box.top)),
+    maxX: Math.max(...boxes.map((box) => box.right)),
+    maxY: Math.max(...boxes.map((box) => box.bottom)),
+  };
+}
+
 interface Box { x: number; y: number; w: number; h: number }
 
 function nodeBox(node: CanvasNode): Box {
@@ -969,31 +1017,12 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
     const children = doc.nodes.filter((node) => node.parentId === groupId);
     if (!children.length) return;
     state.snapshotHistory('layout');
-    const gap = 24;
-    const rowGap = 52;
-    const gridRowGap = 38;
-    const padX = 28;
-    const padTop = 46;
-    const padBottom = 18;
-    const sized = children.map((node) => {
-      const styleWidth =
-        typeof node.style?.width === 'number'
-          ? node.style.width
-          : typeof node.style?.width === 'string'
-            ? Number.parseFloat(node.style.width)
-            : undefined;
-      const width = node.measured?.width ?? node.width ?? (Number.isFinite(styleWidth) ? styleWidth : undefined) ?? 280;
-      const aspect = node.data.mediaAspect;
-      const usesMediaAspect =
-        Boolean(aspect) &&
-        (node.data.kind === 'reference' || node.data.kind === 'model' || node.data.kind === 'output');
-      return {
-        node,
-        w: width,
-        // Reference/generated cards may carry a stale resized height; their native ratio is the truth.
-        h: usesMediaAspect && aspect ? width / aspect : node.measured?.height ?? node.height ?? 220,
-      };
-    });
+    const gap = GROUP_GAP;
+    const gapX = GROUP_GAP_X;
+    const pad = GROUP_PAD;
+    const padX = GROUP_PAD_X;
+    // Each item carries its label height so labels never collide with the card above.
+    const sized = children.map((node) => ({ node, ...cardSize(node), label: cardLabelAbove(node) }));
     const positions = new Map<string, { x: number; y: number }>();
     let width = 0;
     let height = 0;
@@ -1007,47 +1036,55 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
       if (xSpread <= 2 && ySpread > 2) effectiveMode = 'vertical';
       else if (ySpread <= 2 && xSpread > 2) effectiveMode = 'horizontal';
     }
-    if (effectiveMode === 'horizontal' || effectiveMode === 'vertical') {
-      let cursor = mode === 'horizontal' ? padX : padTop;
+    if (effectiveMode === 'horizontal') {
+      const label = Math.max(...sized.map((item) => item.label));
+      let cursor = padX;
       for (const item of sized) {
-        positions.set(item.node.id, effectiveMode === 'horizontal' ? { x: cursor, y: padTop } : { x: padX, y: cursor });
-        cursor += (effectiveMode === 'horizontal' ? item.w : item.h) + (effectiveMode === 'horizontal' ? gap : rowGap);
+        positions.set(item.node.id, { x: cursor, y: pad + label });
+        cursor += item.w + gapX;
       }
-      if (effectiveMode === 'horizontal') {
-        width = padX * 2 + sized.reduce((sum, item) => sum + item.w, 0) + gap * (sized.length - 1);
-        height = padTop + padBottom + Math.max(...sized.map((item) => item.h));
-      } else {
-        width = padX * 2 + Math.max(...sized.map((item) => item.w));
-        height = padTop + padBottom + sized.reduce((sum, item) => sum + item.h, 0) + rowGap * (sized.length - 1);
+      width = padX * 2 + sized.reduce((sum, item) => sum + item.w, 0) + gapX * (sized.length - 1);
+      height = pad * 2 + label + Math.max(...sized.map((item) => item.h));
+    } else if (effectiveMode === 'vertical') {
+      let cursor = pad;
+      for (const item of sized) {
+        positions.set(item.node.id, { x: padX, y: cursor + item.label });
+        cursor += item.label + item.h + gap;
       }
+      width = padX * 2 + Math.max(...sized.map((item) => item.w));
+      height = cursor - gap + pad;
     } else {
       const columns =
         effectiveMode === 'grid' ? Math.min(2, sized.length) : Math.min(sized.length, Math.ceil(Math.sqrt(sized.length)));
       const rows = Math.ceil(sized.length / columns);
       const colWidths = Array.from({ length: columns }, () => 0);
+      const rowLabels = Array.from({ length: rows }, () => 0);
       const rowHeights = Array.from({ length: rows }, () => 0);
       sized.forEach((item, index) => {
         const column = index % columns;
         const row = Math.floor(index / columns);
         colWidths[column] = Math.max(colWidths[column], item.w);
+        rowLabels[row] = Math.max(rowLabels[row], item.label);
         rowHeights[row] = Math.max(rowHeights[row], item.h);
       });
       const colX = [padX];
       for (let index = 1; index < columns; index += 1) {
-        colX[index] = colX[index - 1] + colWidths[index - 1] + gap;
+        colX[index] = colX[index - 1] + colWidths[index - 1] + gapX;
       }
-      const rowY = [padTop];
+      const rowY = [pad];
       for (let index = 1; index < rows; index += 1) {
-        rowY[index] = rowY[index - 1] + rowHeights[index - 1] + gridRowGap;
+        rowY[index] = rowY[index - 1] + rowLabels[index - 1] + rowHeights[index - 1] + gap;
       }
       sized.forEach((item, index) => {
-        positions.set(item.node.id, {
-          x: colX[index % columns],
-          y: rowY[Math.floor(index / columns)],
-        });
+        const row = Math.floor(index / columns);
+        positions.set(item.node.id, { x: colX[index % columns], y: rowY[row] + rowLabels[row] });
       });
-      width = padX * 2 + colWidths.reduce((sum, value) => sum + value, 0) + gap * (columns - 1);
-      height = padTop + padBottom + rowHeights.reduce((sum, value) => sum + value, 0) + gridRowGap * (rows - 1);
+      width = padX * 2 + colWidths.reduce((sum, value) => sum + value, 0) + gapX * (columns - 1);
+      height =
+        pad * 2 +
+        rowLabels.reduce((sum, value) => sum + value, 0) +
+        rowHeights.reduce((sum, value) => sum + value, 0) +
+        gap * (rows - 1);
     }
     set((current) => ({
       docs: {
@@ -1103,21 +1140,11 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
       if (!group) return {};
       const children = doc.nodes.filter((node) => node.parentId === groupId);
       if (!children.length) return {};
-      const padX = 28;
-      const padTop = 46;
-      const padBottom = 18;
-      const minX = Math.min(...children.map((node) => node.position.x));
-      const minY = Math.min(...children.map((node) => node.position.y));
-      const maxX = Math.max(
-        ...children.map((node) => node.position.x + (node.measured?.width ?? node.width ?? 280)),
-      );
-      const maxY = Math.max(
-        ...children.map((node) => node.position.y + (node.measured?.height ?? node.height ?? 220)),
-      );
-      const groupX = group.position.x + minX - padX;
-      const groupY = group.position.y + minY - padTop;
-      const width = maxX - minX + padX * 2;
-      const height = maxY - minY + padTop + padBottom;
+      const { minX, minTop, maxX, maxY } = cardsBounds(children);
+      const groupX = group.position.x + minX - GROUP_PAD_X;
+      const groupY = group.position.y + minTop - GROUP_PAD;
+      const width = maxX - minX + GROUP_PAD_X * 2;
+      const height = maxY - minTop + GROUP_PAD * 2;
       return {
         docs: {
           ...state.docs,
@@ -1137,7 +1164,7 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
                 return {
                   ...node,
                   extent: undefined,
-                  position: { x: node.position.x - minX + padX, y: node.position.y - minY + padTop },
+                  position: { x: node.position.x - minX + GROUP_PAD_X, y: node.position.y - minTop + GROUP_PAD },
                 };
               }
               return node;
@@ -1988,19 +2015,11 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
       return;
     }
     state.snapshotHistory();
-    const paddingX = 28;
-    const paddingTop = 46;
-    const paddingBottom = 18;
-    const minX = Math.min(...members.map((node) => node.position.x));
-    const minY = Math.min(...members.map((node) => node.position.y));
-    const maxX = Math.max(
-      ...members.map((node) => node.position.x + (node.measured?.width ?? 282)),
-    );
-    const maxY = Math.max(
-      ...members.map((node) => node.position.y + (node.measured?.height ?? 320)),
-    );
-    const groupX = minX - paddingX;
-    const groupY = minY - paddingTop;
+    const bounds = cardsBounds(members);
+    const groupX = bounds.minX - GROUP_PAD_X;
+    const groupY = bounds.minTop - GROUP_PAD;
+    const groupWidth = bounds.maxX - bounds.minX + GROUP_PAD_X * 2;
+    const groupHeight = bounds.maxY - bounds.minTop + GROUP_PAD * 2;
     const groupId = uid();
     const groupMediaUrls = members.flatMap((node) =>
       node.data.previewUrl
@@ -2023,12 +2042,9 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
       type: 'canvas',
       position: { x: groupX, y: groupY },
       data: { kind: 'group', title: nextCollectionName(doc.nodes), status: 'idle', tag: commonTag },
-      width: maxX - minX + paddingX * 2,
-      height: maxY - minY + paddingTop + paddingBottom,
-      style: {
-        width: maxX - minX + paddingX * 2,
-        height: maxY - minY + paddingTop + paddingBottom,
-      },
+      width: groupWidth,
+      height: groupHeight,
+      style: { width: groupWidth, height: groupHeight },
       zIndex: -1,
       selectable: true,
       draggable: true,

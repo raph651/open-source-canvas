@@ -6446,3 +6446,230 @@ html[data-demo='static'] .editor--canvas { height: 100%; min-height: 0; }
 /* Ungrouped assets sit flush with the panel edge instead of under the group indent. */
 .assetlib-section--ungrouped { margin-left: -16px; }
 .assetlib-section--ungrouped .assetlib-row { border-radius: 0 9px 9px 0; }
+
+/* ------------------------------------------------------------------
+   Release polish: theme-aware board, calmer dots, larger chrome.
+   The board follows the app theme: soft grey in light, near-black in dark.
+   ------------------------------------------------------------------ */
+.canvas-stage {
+  --board-bg: #eceef1;
+  --board-bg-hi: #f4f5f7;
+  --board-ink: #161a20;
+  --board-ink-2: rgba(22, 26, 32, 0.58);
+  --board-line: rgba(22, 26, 32, 0.16);
+  --board-line-strong: rgba(22, 26, 32, 0.72);
+  --board-hover: rgba(22, 26, 32, 0.07);
+  --board-ring: #ffffff;
+  --grid-dot: rgba(40, 46, 56, 0.24);
+  background: var(--board-bg);
+}
+:root[data-theme='dark'] .canvas-stage {
+  --board-bg: #0c0d0f;
+  --board-bg-hi: #141518;
+  --board-ink: #eceef2;
+  --board-ink-2: rgba(236, 238, 242, 0.6);
+  --board-line: rgba(236, 238, 242, 0.16);
+  --board-line-strong: rgba(236, 238, 242, 0.7);
+  --board-hover: rgba(236, 238, 242, 0.08);
+  --board-ring: #0c0d0f;
+  --grid-dot: rgba(200, 204, 212, 0.44);
+}
+.canvas-stage .react-flow {
+  background-color: var(--board-bg);
+  background-image:
+    radial-gradient(70% 60% at 50% 35%, var(--board-bg-hi), transparent 75%),
+    radial-gradient(50% 40% at 10% 0%, rgba(var(--accent-rgb), 0.06), transparent 70%);
+  background-size: 100% 100%, 100% 100%;
+  background-position: 0 0, 0 0;
+  animation: none;
+  box-shadow: none;
+}
+
+/* Labels and controls on the board use board ink, so they read on either theme. */
+.node--reference .node__title,
+.node--frameless .node__title {
+  color: var(--board-ink);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.node--reference .node__ref-kind { color: var(--accent); }
+.node--reference .node__ref-kind svg { width: 14px; height: 14px; }
+.node--reference .node__tag-btn,
+.node--frameless .node__tag-btn { color: var(--board-ink-2); }
+.node--reference .node__tag-btn:hover,
+.node--frameless .node__tag-btn:hover { background: var(--board-hover); color: var(--board-ink); }
+.node-group__title,
+.node-group__title--edit { color: var(--group-tag, var(--board-ink)); font-size: 13px; }
+
+/* Outlines follow board ink instead of fixed black. */
+.node:not(.node--group):hover { outline-color: var(--board-line-strong); }
+.node--group { border-color: var(--board-line) !important; }
+.node--group.node--selected { border-color: var(--board-line) !important; }
+.node--group:hover { border-color: var(--board-line-strong) !important; }
+.node--reference.node--selected .node__media,
+.node--frameless.node--selected .node__media {
+  box-shadow:
+    0 0 0 2px var(--board-ring),
+    0 0 0 3.5px rgba(var(--accent-rgb), 0.9),
+    0 18px 45px rgba(0, 0, 0, 0.22) !important;
+}
+.node--reference .node-resizer__line,
+.node--frameless .node-resizer__line,
+.node--reference .node-resizer__handle,
+.node--frameless .node-resizer__handle { border-color: var(--board-line-strong) !important; }
+
+/* Wires: a touch thicker and in the accent, so the flow is easy to follow. */
+.canvas-stage .react-flow__edge-path { stroke-width: 2px; }
+
+/* Floating chrome on one scale:
+   island = 1px border, 4px padding, 14px radius; controls inside = 36px tall, 10px radius;
+   type = 13px for controls and titles, 12px for secondary; icons 16px. */
+.canvas-topbar__left,
+.topbar-tools,
+.canvas-action-pill {
+  height: 46px;
+  padding: 4px;
+  border-width: 1px !important;
+  border-radius: 14px !important;
+  gap: 2px;
+  align-items: center;
+}
+.canvas-topbar__left { padding-right: 10px; gap: 8px; }
+.canvas-logo { width: 36px; height: 36px; border-radius: 10px; }
+.canvas-title { height: 36px; font-size: 13px; font-weight: 600; }
+.comfy-status,
+.topbar-tools .comfy-status,
+.canvas-pill-button {
+  height: 36px;
+  border-radius: 10px !important;
+  font-size: 13px;
+  font-weight: 500;
+  padding-inline: 12px;
+  gap: 7px;
+}
+.canvas-pill-button--share { font-weight: 600; }
+.comfy-status svg,
+.topbar-tools .comfy-status svg,
+.canvas-pill-button svg { width: 16px; height: 16px; }
+
+/* Media cards are frameless on the board in both themes. */
+:root[data-theme='dark'] .node--reference,
+:root[data-theme='dark'] .node--frameless { border-color: transparent; }
+.comfy-status__dot { width: 6px; height: 6px; }
+
+.canvas-dock {
+  padding: 4px;
+  gap: 2px;
+  border-width: 1px;
+  border-radius: 14px;
+}
+.canvas-dock button { width: 40px; height: 40px; border-radius: 10px; }
+.canvas-dock button svg { width: 18px; height: 18px; }
+
+.canvas-zoom {
+  height: 36px;
+  padding: 4px;
+  border-width: 1px;
+  border-radius: 10px;
+  font-size: 12px;
+}
+.canvas-zoom button { width: 28px; height: 28px; border-radius: 7px; }
+.canvas-zoom button svg { width: 15px; height: 15px; }
+
+:root[data-theme='dark'] .canvas-topbar__left,
+:root[data-theme='dark'] .topbar-tools,
+:root[data-theme='dark'] .canvas-action-pill,
+:root[data-theme='dark'] .canvas-zoom,
+:root[data-theme='dark'] .canvas-dock {
+  background: rgba(22, 23, 27, 0.9);
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+/* Card type scale: one family (Inter), sized against the 13px card title.
+   title 13 / prompt 12 / controls 11 / badges 9.5. */
+.node__title { font-family: var(--font-ui); }
+.node__quick-composer textarea,
+.prompt-field--node .prompt-mirror { font-size: 12px; line-height: 1.6; padding: 10px 12px 9px; }
+.node__quick-chip select,
+.tool-picker--node .tool-picker__trigger,
+.tool-picker--node .tool-picker__trigger span,
+.node__quick-number {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.node__quick-chip,
+.node__quick-number { height: 24px; }
+.node__quick-meta-row { gap: 12px; padding: 2px 10px 0; }
+.node__quick-model select,
+.model-picker__name { font-size: 11.5px; font-weight: 500; }
+.node__quick-generate {
+  height: 26px;
+  padding: 0 12px;
+  gap: 5px;
+  font-size: 11px;
+  letter-spacing: 0;
+}
+.node__play { font-family: var(--font-ui); font-size: 9.5px; font-weight: 600; padding: 4px 8px; }
+.node__render strong { font-size: 12px; }
+.node__render small { font-size: 10px; }
+
+/* Mention chip covers its "@handle" exactly: the thumbnail takes the "@" slot and
+   the handle text keeps the same size, so nothing is cut off. */
+.prompt-mention-chip {
+  font-size: 1em;
+  gap: 0;
+  padding: 0;
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), .16);
+  font-weight: inherit;
+  letter-spacing: inherit;
+  overflow: visible;
+}
+.prompt-mention-chip img { width: 0.8em; height: 0.8em; margin-right: 0.06em; border-radius: 2px; }
+.prompt-mention-kind { width: 0.86em; font-size: 0.75em; text-align: center; }
+.prompt-mention-chip span { overflow: visible; text-overflow: clip; }
+
+/* Selected generation card: the prompt panel is attached to the image as one unit,
+   with a single selection outline around both. */
+.node--frameless.node--selected .node__body > .node__quick {
+  margin-top: 0;
+  border: 1px solid var(--board-line, var(--line-strong));
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.16);
+}
+.node--reference.node--selected .node__media,
+.node--frameless.node--selected .node__media { box-shadow: none !important; }
+/* One line per selection: the card's resize frame marks it; React Flow's own dotted
+   multi-selection rectangle is hidden because the canvas draws its own selection box. */
+.node--frameless.node--selected,
+.node--reference.node--selected { outline: none; }
+.canvas-stage .react-flow__nodesselection-rect {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+/* Frames ease in instead of popping: the multi-selection box and a group frame
+   fade and settle from slightly larger over ~220ms. */
+@keyframes frame-in {
+  from { opacity: 0; transform: scale(1.025); }
+  to { opacity: 1; transform: scale(1); }
+}
+.canvas-selection-bounds {
+  transform-origin: center;
+  animation:
+    frame-in 220ms cubic-bezier(0.23, 1, 0.32, 1) both,
+    selection-breathe 2.8s ease-in-out 220ms infinite;
+}
+.node--group {
+  transform-origin: center;
+  animation: frame-in 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .canvas-selection-bounds,
+  .node--group { animation: none; }
+}

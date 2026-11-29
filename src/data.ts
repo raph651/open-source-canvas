@@ -425,19 +425,19 @@ function buildMarketingStudio() {
     previewUrl: asset('templates/marketing-studio/reference.jpg'),
     mediaKind: 'image',
   });
-  const product = node(`${p}-product`, 'reference', 20, 360, {
+  const product = node(`${p}-product`, 'reference', 20, 520, {
     title: 'Product',
     label: 'PRODUCT',
     previewUrl: asset('templates/marketing-studio/product.jpg'),
     mediaKind: 'image',
   });
-  const avatar = node(`${p}-avatar`, 'reference', 20, 640, {
+  const avatar = node(`${p}-avatar`, 'reference', 20, 960, {
     title: 'Avatar',
     label: 'AVATAR',
     previewUrl: asset('templates/marketing-studio/avatar.jpg'),
     mediaKind: 'image',
   });
-  const image = node(`${p}-image`, 'model', 420, 260, {
+  const image = node(`${p}-image`, 'model', 440, 480, {
     title: 'Seedream 5.0 Pro',
     model: 'seedream-5.0-pro',
     prompt:

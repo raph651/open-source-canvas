@@ -3,6 +3,7 @@ import { anchoredPoint, nodeAt, nodeBoxes, perimeterSlot, reactionPoint } from '
 import {
   Background,
   BackgroundVariant,
+  SelectionMode,
   ConnectionLineType,
   MarkerType,
   MiniMap,
@@ -71,7 +72,27 @@ import { THEME_LABEL, ThemeIcon } from './ThemeToggle';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { ACCENTS, getAccent } from '../lib/theme';
 import { fileToNodeMedia } from '../lib/media';
-import type { AssetMediaInput, CanvasNodeData, CanvasStroke, ModelId, NodeKind, ShapeKind } from '../types';
+import type { AssetMediaInput, CanvasNode, CanvasNodeData, CanvasStroke, ModelId, NodeKind, ShapeKind } from '../types';
+
+// Media cards size from their aspect ratio. A stored height (left over from resizing
+// while the prompt composer was open) would keep an invisible, clickable block under the
+// image, so drop it before the nodes reach React Flow. Cached per node to keep identity.
+const intrinsicNodeCache = new WeakMap<CanvasNode, CanvasNode>();
+function withIntrinsicHeight(node: CanvasNode): CanvasNode {
+  const data = node.data;
+  const usesAspect =
+    node.height != null &&
+    Boolean(data?.mediaAspect && data.mediaAspect > 0) &&
+    (data?.kind === 'reference' || data?.kind === 'model' || data?.kind === 'output');
+  if (!usesAspect) return node;
+  let cached = intrinsicNodeCache.get(node);
+  if (!cached) {
+    cached = { ...node, height: undefined };
+    intrinsicNodeCache.set(node, cached);
+  }
+  return cached;
+}
+
 
 const nodeTypes: NodeTypes = { canvas: CanvasNodeView };
 
@@ -1002,32 +1023,31 @@ function EditorCanvas() {
       const nodeElement = element.querySelector<HTMLElement>(':scope > .node');
       const media = nodeElement?.querySelector<HTMLElement>(':scope > .node__body > .node__media');
       const rect = (media ?? element).getBoundingClientRect();
-      // Reference, frameless and group headers sit above the frame.
-      const headerAbove = Boolean(
-        nodeElement &&
-          (nodeElement.classList.contains('node--reference') ||
-            nodeElement.classList.contains('node--frameless') ||
-            nodeElement.classList.contains('node--group')),
-      );
+      // Labels of media cards and group titles sit above the frame: include their real box.
+      const head = nodeElement?.querySelector<HTMLElement>(':scope > .node__head, :scope > .node-group__head');
+      const headRect = head && head.offsetParent ? head.getBoundingClientRect() : null;
+      const top = headRect && headRect.height > 0 ? Math.min(rect.top, headRect.top) : rect.top;
       rects.push({
         left: rect.left - stageRect.left,
-        top: rect.top - stageRect.top - (headerAbove ? 26 : 0),
+        top: top - stageRect.top,
         right: rect.right - stageRect.left,
         bottom: rect.bottom - stageRect.top,
       });
     }
     if (rects.length < 2) return null;
-    const pad = 4;
-    const bottomPad = 14;
+    // Padding scales with zoom; the sides get more room than top and bottom so the
+    // box does not sit tight against the cards' left and right edges.
+    const pad = Math.min(14, Math.max(6, 10 * zoom));
+    const padX = Math.min(36, Math.max(16, 26 * zoom));
     const left = Math.min(...rects.map((rect) => rect.left));
     const top = Math.min(...rects.map((rect) => rect.top));
     const right = Math.max(...rects.map((rect) => rect.right));
     const bottom = Math.max(...rects.map((rect) => rect.bottom));
     return {
-      left: left - pad,
+      left: left - padX,
       top: top - pad,
-      width: right - left + pad * 2,
-      height: bottom - top + pad + bottomPad,
+      width: right - left + padX * 2,
+      height: bottom - top + pad * 2,
       count: rects.length,
     };
   })();
@@ -1149,7 +1169,7 @@ function EditorCanvas() {
         onDrop={(event) => void handleDrop(event)}
       >
         <ReactFlow
-          nodes={doc.nodes}
+          nodes={doc.nodes.map(withIntrinsicHeight)}
           edges={renderedEdges}
           nodeTypes={nodeTypes}
           onNodesChange={onNodesChange}
@@ -1391,6 +1411,7 @@ function EditorCanvas() {
           zoomOnScroll={false}
           zoomOnPinch
           selectionOnDrag={tool === 'select'}
+          selectionMode={SelectionMode.Partial}
           nodesDraggable={tool === 'select'}
           autoPanOnNodeFocus={false}
           elementsSelectable
@@ -1401,8 +1422,8 @@ function EditorCanvas() {
         >
           <Background
             variant={BackgroundVariant.Dots}
-            gap={22}
-            size={2.1 / Math.pow(Math.max(zoom, 1), 1.45)}
+            gap={24}
+            size={1.5 / Math.pow(Math.max(zoom, 1), 1.2)}
             color="var(--grid-dot)"
           />
           <ViewportPortal>
