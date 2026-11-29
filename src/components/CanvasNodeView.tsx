@@ -1,25 +1,33 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Handle, NodeResizer, NodeToolbar, Position, type NodeProps } from '@xyflow/react';
+import { Handle, NodeResizer, NodeToolbar, Position, useUpdateNodeInternals, useViewport, type NodeProps } from '@xyflow/react';
 import {
   AlignCenter,
   AlignLeft,
   AlignRight,
   AlertTriangle,
+  ArrowDown,
+  ArrowRight,
   Bold,
   ChevronDown,
   Clock3,
   Clapperboard,
+  Download,
+  Frame,
   Image as ImageIcon,
   ImagePlus,
+  Check,
   Italic,
   Layers,
+  LayoutGrid,
   LoaderCircle,
   Maximize2,
   MoreHorizontal,
   Play,
   Plus,
+  SlidersHorizontal,
   Sparkles,
+  Tag as TagIcon,
   Ungroup,
   X,
 } from 'lucide-react';
@@ -41,6 +49,7 @@ import { announcePopover, subscribePopoverOpen } from '../lib/popoverBus';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { aspectLabel } from '../lib/format';
 import { runTimeLabel } from '../lib/runTime';
+import { ASSET_TAGS, ASSET_TAG_COLOR } from '../lib/assetLibrary';
 
 const STATUS_LABEL: Record<string, string> = {
   idle: 'Idle',
@@ -62,14 +71,29 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
   const estimate = runTimeLabel(model, measured);
   // A generation shows the name you gave it (double-click the title), otherwise its model's name.
   const modelName = model?.name ?? data.title;
-  const nodeTitle = data.kind === 'model' ? data.label?.trim() || modelName : data.title;
+  const nodeTitle =
+    data.kind === 'model'
+      ? data.label?.trim() || modelName
+      : data.kind === 'reference'
+        ? (data.previewUrl && data.label?.trim()) || data.title
+        : data.title;
   const setSelected = useCanvasStore((state) => state.setSelected);
   const openDetails = useCanvasStore((state) => state.openDetails);
   const openPage = useCanvasStore((state) => state.openPage);
   const storeSelected = useCanvasStore((state) => state.selectedId === id);
+  const storeSelectedIds = useCanvasStore((state) => state.selectedIds);
+  const updateNodeInternals = useUpdateNodeInternals();
   const updateNodeData = useCanvasStore((state) => state.updateNodeData);
+  const groupSelection = useCanvasStore((state) => state.groupSelection);
+  const layoutGroup = useCanvasStore((state) => state.layoutGroup);
+  const resizeNode = useCanvasStore((state) => state.resizeNode);
+  const snapshotHistory = useCanvasStore((state) => state.snapshotHistory);
   const doc = useCanvasStore((state) => (state.activeId ? state.docs[state.activeId] : null));
   const assets = useCanvasStore((state) => state.assets);
+  const assetTags = useCanvasStore((state) => state.assetTags);
+  const referenceTag = data.previewUrl ? assetTags[data.previewUrl] : undefined;
+  const setAssetTag = useCanvasStore((state) => state.setAssetTag);
+  const setGroupTag = useCanvasStore((state) => state.setGroupTag);
   const run = useCanvasStore((state) => state.run);
   const running = useCanvasStore((state) => state.running);
   const progress = useComfyQueue((state) => state.nodeProgress[id]);
@@ -87,10 +111,6 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
     const doc = state.activeId ? state.docs[state.activeId] : null;
     return doc?.nodes.find((node) => node.id === id)?.height ?? null;
   });
-  const childCount = useCanvasStore((state) => {
-    const doc = state.activeId ? state.docs[state.activeId] : null;
-    return doc?.nodes.filter((node) => node.parentId === id).length ?? 0;
-  });
   const pageNodeCount = useCanvasStore((state) =>
     data.kind === 'page' && data.pageId ? state.docs[data.pageId]?.nodes.length ?? 0 : 0,
   );
@@ -105,6 +125,19 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
   const pendingCaretRef = useRef<number | null>(null);
   const [mention, setMention] = useState<{ query: string; start: number; end: number } | null>(null);
   const [tableMenu, setTableMenu] = useState<'color' | 'more' | null>(null);
+  const [tagMenuOpen, setTagMenuOpen] = useState(false);
+  const [groupRenaming, setGroupRenaming] = useState(false);
+  const [groupLayoutOpen, setGroupLayoutOpen] = useState(false);
+  const [groupLayoutPos, setGroupLayoutPos] = useState<{ left: number; top: number } | null>(null);
+  const groupRootRef = useRef<HTMLDivElement>(null);
+  const groupMemberCount = useCanvasStore((state) => {
+    const active = state.activeId ? state.docs[state.activeId] : null;
+    return active?.nodes.filter((node) => node.parentId === id).length ?? 0;
+  });
+  const { zoom } = useViewport();
+  const groupLayoutTimerRef = useRef<number | null>(null);
+  const [groupNameDraft, setGroupNameDraft] = useState('');
+  const [expanded, setExpanded] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   // Height of a model node when it is not selected. The in/out handles stay at this height so the edges do not slide
   // down when the node grows to show its prompt and controls.
@@ -131,10 +164,11 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
       updateNodeData(id, {
         previewUrl: media.url,
         mediaKind: media.kind,
+        mediaAspect: media.aspect,
         label: file.name.replace(/\.[^.]+$/, '').slice(0, 22).toUpperCase(),
         title: media.kind === 'video' ? 'Video' : 'Image',
       });
-      addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload' });
+      addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload', aspect: media.aspect });
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error));
     }
@@ -176,6 +210,20 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
     data.mediaKind === 'video' ||
     Boolean(data.previewUrl?.startsWith('data:video')) ||
     /\.(mp4|webm|mov)(\?|$)/i.test(data.previewUrl ?? '');
+  const mediaUrl =
+    data.kind === 'reference'
+      ? data.previewUrl
+      : data.kind === 'model' || data.kind === 'output'
+        ? outputUrl ?? undefined
+        : undefined;
+  const mediaIsVideo = data.kind === 'reference' ? isVideo : outputKind === 'video';
+  const mediaLabel = data.label?.trim() || data.title || 'Main version';
+  const framelessMedia = Boolean(mediaUrl) && (data.kind === 'model' || data.kind === 'output');
+  const mediaAspect =
+    data.mediaAspect && data.mediaAspect > 0 ? data.mediaAspect : null;
+  const referenceAspect = data.kind === 'reference' ? mediaAspect : null;
+  const intrinsicAspect =
+    data.kind === 'reference' ? referenceAspect : framelessMedia ? mediaAspect : null;
 
   const syncMention = (value: string, caret: number) => {
     const before = value.slice(0, caret);
@@ -290,7 +338,126 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
     };
   }, [quickNumberMenu]);
 
+  useEffect(() => {
+    if (!tagMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest(`[data-node-tag="${id}"]`)) return;
+      setTagMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setTagMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tagMenuOpen, id]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setExpanded(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [expanded]);
+
+  useEffect(() => {
+    if (!groupLayoutOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest('.group-layout-menu, [data-group-layout]')) return;
+      setGroupLayoutOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setGroupLayoutOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [groupLayoutOpen]);
+
+  // The reference label is outside the media box. Re-measure so the selection/resize frame
+  // hugs the image instead of carrying a stale header-height block below it.
+  useLayoutEffect(() => {
+    if (data.kind !== 'reference' && !framelessMedia) return;
+    const frame = window.requestAnimationFrame(() => updateNodeInternals(id));
+    return () => window.cancelAnimationFrame(frame);
+  }, [data.kind, data.mediaAspect, framelessMedia, id, updateNodeInternals]);
+
+  // Moving a node (including a group layout) must refresh its handle bounds so edges stay attached.
+  useLayoutEffect(() => {
+    const frame = window.requestAnimationFrame(() => updateNodeInternals(id));
+    return () => window.cancelAnimationFrame(frame);
+  }, [id, position?.x, position?.y, updateNodeInternals]);
+
   const isSelected = Boolean(selected || storeSelected);
+
+  const gallery = (() => {
+    const ids = storeSelectedIds.length ? storeSelectedIds : [id];
+    const items = ids.flatMap((nodeId) => {
+      const node = doc?.nodes.find((item) => item.id === nodeId);
+      if (!node) return [];
+      if (node.data.kind === 'reference' && node.data.previewUrl) {
+        return [{
+          url: node.data.previewUrl,
+          video: node.data.mediaKind === 'video',
+          label: node.data.label?.trim() || node.data.title || 'Reference',
+        }];
+      }
+      if ((node.data.kind === 'model' || node.data.kind === 'output') && node.data.outputUrl) {
+        return [{
+          url: node.data.outputUrl,
+          video: node.data.outputKind === 'video',
+          label: node.data.label?.trim() || node.data.title || 'Generation',
+        }];
+      }
+      return [];
+    });
+    if (items.length) return items;
+    return mediaUrl ? [{ url: mediaUrl, video: mediaIsVideo, label: mediaLabel }] : [];
+  })();
+
+  const recordMediaAspect = (aspect: number) => {
+    if (!mediaUrl || !Number.isFinite(aspect) || aspect <= 0) return;
+    if (data.mediaAspect && Math.abs(data.mediaAspect - aspect) < 0.01) return;
+    updateNodeData(id, { mediaAspect: aspect });
+  };
+
+  const downloadMedia = () => {
+    const url = mediaUrl;
+    if (!url) return;
+    const base =
+      (mediaLabel || 'asset')
+        .replace(/[\\/:*?"<>|]+/g, '-')
+        .replace(/^\.+/, '')
+        .trim() || 'asset';
+    let extension = mediaIsVideo ? 'mp4' : 'png';
+    if (url.startsWith('data:')) {
+      const mime = url.slice(5, url.indexOf(';'));
+      const sub = mime.split('/')[1];
+      if (sub) extension = sub === 'jpeg' ? 'jpg' : sub;
+    } else {
+      try {
+        const found = new URL(url, window.location.href).pathname.match(/\.([a-z0-9]{2,5})$/i)?.[1];
+        if (found) extension = found;
+      } catch {
+        // Keep the media-kind default.
+      }
+    }
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${base}.${extension}`;
+    anchor.rel = 'noopener';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    showToast(`Downloading ${base}.${extension}…`);
+  };
   useLayoutEffect(() => {
     const box = promptRef.current;
     setPromptOverflows(Boolean(box && box.scrollHeight > box.clientHeight + 1));
@@ -341,24 +508,265 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
     );
   }
 
+  const startGroupResize = (
+    event: ReactPointerEvent<HTMLElement>,
+    mode: 'bottom' | 'right' | 'corner',
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const root = groupRootRef.current;
+    if (!root) return;
+    snapshotHistory('resize');
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startWidth = root.offsetWidth;
+    const startHeight = root.offsetHeight;
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = (moveEvent.clientX - startX) / Math.max(zoom, 0.1);
+      const dy = (moveEvent.clientY - startY) / Math.max(zoom, 0.1);
+      const width = mode === 'bottom' ? startWidth : Math.max(160, startWidth + dx);
+      const height = mode === 'right' ? startHeight : Math.max(120, startHeight + dy);
+      resizeNode(id, Math.round(width), Math.round(height));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const clearGroupLayoutTimer = () => {
+    if (groupLayoutTimerRef.current !== null) {
+      window.clearTimeout(groupLayoutTimerRef.current);
+      groupLayoutTimerRef.current = null;
+    }
+  };
+  const openGroupLayout = (button: HTMLElement) => {
+    clearGroupLayoutTimer();
+    const rect = button.getBoundingClientRect();
+    setGroupLayoutPos({
+      left: Math.min(rect.left, window.innerWidth - 228),
+      top: rect.bottom + 8,
+    });
+    setGroupLayoutOpen(true);
+  };
+  const scheduleGroupLayoutClose = () => {
+    clearGroupLayoutTimer();
+    groupLayoutTimerRef.current = window.setTimeout(() => {
+      setGroupLayoutOpen(false);
+      groupLayoutTimerRef.current = null;
+    }, 160);
+  };
+
   if (data.kind === 'group') {
+    const groupTag = data.tag ?? null;
+    const commitGroupName = () => {
+      const name = groupNameDraft.trim();
+      if (name) updateNodeData(id, { title: name });
+      setGroupRenaming(false);
+    };
     return (
-      <div className={`node node--group ${selected ? 'node--selected' : ''}`}>
-        <div className="node-group__label">
-          <span>{data.title}</span>
-          <small>{childCount} nodes</small>
-          <button
-            className="nodrag"
-            onClick={(event) => {
-              event.stopPropagation();
-              setSelected(id);
-              ungroupSelection();
-            }}
-            title="Ungroup"
+      <div
+        ref={groupRootRef}
+        className={`node node--group ${selected ? 'node--selected' : ''}`}
+        style={groupTag ? { ['--group-tag' as string]: ASSET_TAG_COLOR[groupTag] } : undefined}
+      >
+        <NodeToolbar
+          isVisible={selected || storeSelected}
+          position={Position.Top}
+          offset={52}
+          className="media-toolbar group-toolbar"
+        >
+          <div
+            className="media-toolbar__bar nodrag"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
           >
-            <Ungroup size={12} /> Ungroup
-          </button>
+            <button
+              type="button"
+              className="media-toolbar__btn"
+              data-tooltip="Ungroup"
+              aria-label="Ungroup"
+              onClick={() => {
+                setSelected(id);
+                ungroupSelection();
+              }}
+            >
+              <Ungroup size={15} />
+            </button>
+            <span className="media-toolbar__divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="media-toolbar__btn media-toolbar__btn--layout"
+              data-tooltip={groupMemberCount < 2 ? 'At least 2 members are required' : 'Layout'}
+              data-group-layout
+              aria-label="Group layout"
+              aria-haspopup="menu"
+              aria-expanded={groupLayoutOpen}
+              disabled={groupMemberCount < 2}
+              aria-disabled={groupMemberCount < 2}
+              onMouseEnter={(event) => {
+                if (groupMemberCount >= 2) openGroupLayout(event.currentTarget);
+              }}
+              onMouseLeave={scheduleGroupLayoutClose}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (groupMemberCount < 2) return;
+                if (groupLayoutOpen) {
+                  setGroupLayoutOpen(false);
+                } else {
+                  openGroupLayout(event.currentTarget);
+                }
+              }}
+            >
+              <LayoutGrid size={15} />
+              <ChevronDown
+                size={10}
+                className={groupLayoutOpen ? 'group-layout-chevron is-open' : 'group-layout-chevron'}
+              />
+            </button>
+          </div>
+        </NodeToolbar>
+        {groupLayoutOpen && groupLayoutPos &&
+          createPortal(
+            <div
+              className="group-layout-menu"
+              style={{ left: groupLayoutPos.left, top: groupLayoutPos.top }}
+              role="menu"
+              aria-label="Group layout"
+              onMouseEnter={clearGroupLayoutTimer}
+              onMouseLeave={scheduleGroupLayoutClose}
+            >
+              <button type="button" onClick={() => { layoutGroup(id, 'grid'); setGroupLayoutOpen(false); }}>
+                <LayoutGrid size={14} /> Grid
+              </button>
+              <button type="button" onClick={() => { layoutGroup(id, 'auto'); setGroupLayoutOpen(false); }}>
+                <Sparkles size={14} /> Auto layout
+              </button>
+              <span className="group-layout-menu__sep" />
+              <button type="button" onClick={() => { layoutGroup(id, 'horizontal'); setGroupLayoutOpen(false); }}>
+                <ArrowRight size={14} /> Arrange horizontally
+              </button>
+              <button type="button" onClick={() => { layoutGroup(id, 'vertical'); setGroupLayoutOpen(false); }}>
+                <ArrowDown size={14} /> Arrange vertically
+              </button>
+            </div>,
+            document.body,
+          )}
+        <div className="node-group__head">
+          <span className="node-group__icon" aria-hidden="true">
+            <Frame size={12} />
+          </span>
+          {groupRenaming ? (
+            <input
+              className="node-group__title node-group__title--edit nodrag"
+              autoFocus
+              maxLength={40}
+              value={groupNameDraft}
+              placeholder={data.title}
+              aria-label="Group name"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => event.stopPropagation()}
+              onFocus={(event) => event.currentTarget.select()}
+              onChange={(event) => setGroupNameDraft(event.target.value)}
+              onBlur={commitGroupName}
+              onKeyDown={(event) => {
+                event.stopPropagation();
+                if (event.key === 'Enter') event.currentTarget.blur();
+                if (event.key === 'Escape') setGroupRenaming(false);
+              }}
+            />
+          ) : (
+            <span
+              className="node-group__title"
+              title="Double-click to rename"
+              onDoubleClick={(event) => {
+                event.stopPropagation();
+                setGroupNameDraft(data.title);
+                setGroupRenaming(true);
+              }}
+            >
+              {data.title}
+            </span>
+          )}
+          <div className="node__tag node-group__tag" data-node-tag={id}>
+            <button
+              type="button"
+              className={groupTag ? 'node__tag-btn is-set' : 'node__tag-btn'}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                setTagMenuOpen((value) => !value);
+              }}
+              data-tooltip="Tag group"
+              aria-label="Tag group"
+              aria-haspopup="menu"
+              aria-expanded={tagMenuOpen}
+            >
+              {groupTag ? (
+                <span className="node__tag-dot" style={{ background: ASSET_TAG_COLOR[groupTag] }} />
+              ) : (
+                <TagIcon size={11} />
+              )}
+            </button>
+            {tagMenuOpen && (
+              <div className="node__tag-menu node-group__tag-menu" role="menu" aria-label="Group tag colour">
+                <button
+                  type="button"
+                  className={!groupTag ? 'node__tag-option node__tag-option--none is-on' : 'node__tag-option node__tag-option--none'}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setGroupTag(id, null);
+                    setTagMenuOpen(false);
+                  }}
+                  title="No tag"
+                  aria-label="No tag"
+                />
+                {ASSET_TAGS.map((tag) => {
+                  const on = groupTag === tag.id;
+                  return (
+                    <button
+                      key={tag.id}
+                      type="button"
+                      className={on ? 'node__tag-option is-on' : 'node__tag-option'}
+                      style={{ ['--tag-color' as string]: tag.color }}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setGroupTag(id, on ? null : tag.id);
+                        setTagMenuOpen(false);
+                      }}
+                      title={tag.label}
+                      aria-pressed={on}
+                      aria-label={`Tag group ${tag.label}`}
+                    >
+                      {on && <Check size={11} />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
+        <span
+          className="node-group__resize-handle is-bottom nodrag"
+          onPointerDown={(event) => startGroupResize(event, 'bottom')}
+          title="Resize group"
+        />
+        <span
+          className="node-group__resize-handle is-right nodrag"
+          onPointerDown={(event) => startGroupResize(event, 'right')}
+          title="Resize group"
+        />
+        <span
+          className="node-group__resize-handle is-corner nodrag"
+          onPointerDown={(event) => startGroupResize(event, 'corner')}
+          title="Resize group"
+        />
       </div>
     );
   }
@@ -375,27 +783,96 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
       className={[
         'node',
         `node--${data.kind}`,
+        framelessMedia ? 'node--frameless' : '',
         selected || storeSelected ? 'node--selected' : '',
         status !== 'idle' ? `node--${status}` : '',
       ].join(' ')}
       style={{
         ['--node-accent' as string]: accentColor,
         width: storedWidth ?? undefined,
-        height: storedHeight ?? undefined,
+        height: intrinsicAspect ? undefined : storedHeight ?? undefined,
       }}
     >
       <NodeResizer
         minWidth={220}
         minHeight={data.kind === 'model' ? 300 : data.kind === 'table' ? 220 : 120}
         isVisible={selected || storeSelected}
+        keepAspectRatio={Boolean(intrinsicAspect)}
         lineClassName="node-resizer__line"
         handleClassName="node-resizer__handle"
       />
+      {mediaUrl && (data.kind === 'reference' || framelessMedia) && (
+        <NodeToolbar
+          isVisible={isSelected && storeSelected}
+          position={Position.Top}
+          offset={46}
+          className="media-toolbar"
+        >
+          <div
+            className="media-toolbar__bar nodrag"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="media-toolbar__btn"
+              data-tooltip="Expand view"
+              aria-label="Expand view"
+              onClick={() => setExpanded(true)}
+            >
+              <Maximize2 size={15} />
+            </button>
+            <span className="media-toolbar__divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="media-toolbar__btn"
+              data-tooltip="Download"
+              aria-label="Download"
+              onClick={downloadMedia}
+            >
+              <Download size={15} />
+            </button>
+            {data.kind === 'model' && (
+              <>
+                <span className="media-toolbar__divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="media-toolbar__btn"
+                  title="Generation settings"
+                  aria-label="Generation settings"
+                  onClick={() => openDetails(id, true)}
+                >
+                  <SlidersHorizontal size={15} />
+                </button>
+              </>
+            )}
+            {storeSelectedIds.length > 1 && (
+              <>
+                <span className="media-toolbar__divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="media-toolbar__btn"
+                  onClick={() => groupSelection()}
+                  data-tooltip="Group"
+                  aria-label={`Group ${storeSelectedIds.length} selected nodes`}
+                >
+                  <Frame size={15} />
+                </button>
+              </>
+            )}
+          </div>
+        </NodeToolbar>
+      )}
       {data.kind !== 'prompt' && data.kind !== 'reference' && data.kind !== 'note' && data.kind !== 'shape' && data.kind !== 'table' && (
         <Handle type="target" position={Position.Left} className="node-handle node-handle--in" style={handleStyle} />
       )}
 
       <div className="node__head">
+        {data.kind === 'reference' && (
+          <span className="node__ref-kind" title={isVideo ? 'Video reference' : 'Image reference'}>
+            {isVideo ? <Clapperboard size={11} /> : <ImageIcon size={11} />}
+          </span>
+        )}
         {data.kind === 'model' && renaming ? (
           <input
             className="node__title node__title--edit nodrag nopan"
@@ -440,7 +917,7 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
             onChange={switchGenerationFamily}
           />
         )}
-        {status !== 'idle' && data.kind !== 'note' && data.kind !== 'table' && (
+        {status !== 'idle' && data.kind !== 'note' && data.kind !== 'table' && !framelessMedia && (
           <span className={`node__status node__status--${status}`}>
             {status === 'running' || status === 'queued' ? (
               <LoaderCircle size={11} className="spin" />
@@ -451,6 +928,68 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
             )}
             {status === 'running' && progress?.stage === 'queued' ? 'Queued' : STATUS_LABEL[status]}
           </span>
+        )}
+        {data.kind === 'reference' && data.previewUrl && (
+          <div className={tagMenuOpen ? 'node__tag nodrag is-open' : 'node__tag nodrag'} data-node-tag={id}>
+            <button
+              type="button"
+              className={referenceTag ? 'node__tag-btn is-set' : 'node__tag-btn'}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                setTagMenuOpen((value) => !value);
+              }}
+              title={referenceTag ? 'Change tag' : 'Tag this asset'}
+              aria-label="Change tag"
+              aria-haspopup="menu"
+              aria-expanded={tagMenuOpen}
+            >
+              {referenceTag ? (
+                <span className="node__tag-dot" style={{ background: ASSET_TAG_COLOR[referenceTag] }} />
+              ) : (
+                <TagIcon size={12} />
+              )}
+            </button>
+            {tagMenuOpen && (
+              <div className="node__tag-menu" role="menu" aria-label="Tag colour">
+                <button
+                  type="button"
+                  className={!referenceTag ? 'node__tag-option node__tag-option--none is-on' : 'node__tag-option node__tag-option--none'}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setAssetTag(data.previewUrl!, null);
+                    setTagMenuOpen(false);
+                  }}
+                  title="No tag"
+                  aria-pressed={!referenceTag}
+                  aria-label="No tag"
+                />
+                {ASSET_TAGS.map((tag) => {
+                  const on = referenceTag === tag.id;
+                  return (
+                    <button
+                      key={tag.id}
+                      type="button"
+                      className={on ? 'node__tag-option is-on' : 'node__tag-option'}
+                      style={{ ['--tag-color' as string]: tag.color }}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setAssetTag(data.previewUrl!, on ? null : tag.id);
+                        setTagMenuOpen(false);
+                      }}
+                      title={`${tag.label}${on ? ' (click to clear)' : ''}`}
+                      aria-pressed={on}
+                      aria-label={`Tag ${tag.label}`}
+                    >
+                      {on && <Check size={11} />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         )}
       </div>
 
@@ -466,11 +1005,34 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
         {data.kind === 'model' && (
           <>
             {outputUrl ? (
-              <div className="node__media">
+              <div
+                className={`node__media${mediaAspect ? ' node__media--intrinsic' : ''}`}
+                style={mediaAspect ? { aspectRatio: `${mediaAspect}` } : undefined}
+              >
                 {outputKind === 'video' ? (
-                  <video src={outputUrl} autoPlay muted loop playsInline />
+                  <video
+                    src={outputUrl}
+                    autoPlay
+                    muted
+                    loop
+                    playsInline
+                    onLoadedMetadata={(event) => {
+                      const video = event.currentTarget;
+                      if (video.videoWidth && video.videoHeight) {
+                        recordMediaAspect(video.videoWidth / video.videoHeight);
+                      }
+                    }}
+                  />
                 ) : (
-                  <img src={outputUrl} alt={`${data.title} output`} draggable={false} />
+                  <img
+                    src={outputUrl}
+                    alt={`${data.title} output`}
+                    draggable={false}
+                    onLoad={(event) => {
+                      const image = event.currentTarget;
+                      recordMediaAspect(image.naturalWidth / image.naturalHeight);
+                    }}
+                  />
                 )}
                 {outputKind === 'video' && (
                   <span className="node__play"><Play size={12} fill="currentColor" /> LTX</span>
@@ -717,7 +1279,10 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
 
         {data.kind === 'reference' && (
           <>
-            <div className="node__media node__media--reference">
+            <div
+              className={`node__media node__media--reference${referenceAspect ? ' node__media--intrinsic' : ''}`}
+              style={referenceAspect ? { aspectRatio: `${referenceAspect}` } : undefined}
+            >
               <input
                 ref={fileRef}
                 type="file"
@@ -728,9 +1293,17 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
               {data.previewUrl ? (
                 <>
                   {isVideo ? (
-                    <HoverVideo src={data.previewUrl} />
+                    <HoverVideo src={data.previewUrl} onAspect={recordMediaAspect} />
                   ) : (
-                    <img src={data.previewUrl} alt={data.label ?? 'Reference'} draggable={false} />
+                    <img
+                      src={data.previewUrl}
+                      alt={data.label ?? 'Reference'}
+                      draggable={false}
+                      onLoad={(event) => {
+                        const image = event.currentTarget;
+                        recordMediaAspect(image.naturalWidth / image.naturalHeight);
+                      }}
+                    />
                   )}
                 </>
               ) : (
@@ -746,14 +1319,16 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
                   <small>PNG · JPG · MP4 · WebM</small>
                 </button>
               )}
-              <span className="node__media-tag"><ImageIcon size={11} /> {data.label ?? 'ANCHOR'}</span>
             </div>
           </>
         )}
 
         {data.kind === 'output' && (
           <>
-            <div className="node__media node__media--output">
+            <div
+              className={`node__media node__media--output${mediaAspect ? ' node__media--intrinsic' : ''}`}
+              style={mediaAspect ? { aspectRatio: `${mediaAspect}` } : undefined}
+            >
               {outputUrl ? (
                 outputKind === 'video' ? (
                   <video
@@ -762,14 +1337,24 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
                     muted
                     loop
                     playsInline
-                    onLoadedMetadata={(event) => setOutputSize({ url: outputUrl, width: event.currentTarget.videoWidth, height: event.currentTarget.videoHeight })}
+                    onLoadedMetadata={(event) => {
+                      const video = event.currentTarget;
+                      setOutputSize({ url: outputUrl, width: video.videoWidth, height: video.videoHeight });
+                      if (video.videoWidth && video.videoHeight) {
+                        recordMediaAspect(video.videoWidth / video.videoHeight);
+                      }
+                    }}
                   />
                 ) : (
                   <img
                     src={outputUrl}
                     alt="Final output"
                     draggable={false}
-                    onLoad={(event) => setOutputSize({ url: outputUrl, width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
+                    onLoad={(event) => {
+                      const image = event.currentTarget;
+                      setOutputSize({ url: outputUrl, width: image.naturalWidth, height: image.naturalHeight });
+                      recordMediaAspect(image.naturalWidth / image.naturalHeight);
+                    }}
                   />
                 )
               ) : (
@@ -1032,6 +1617,59 @@ export function CanvasNodeView({ id, data, selected }: NodeProps<CanvasNode>) {
       {data.kind !== 'output' && data.kind !== 'note' && data.kind !== 'shape' && data.kind !== 'table' && (
         <Handle type="source" position={Position.Right} className="node-handle node-handle--out" style={handleStyle} />
       )}
+      {data.kind === 'reference' && (
+        <span className="node-ref-plus" aria-hidden="true">
+          <Plus size={11} />
+        </span>
+      )}
+      {expanded && mediaUrl &&
+        createPortal(
+          <div
+            className="media-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${mediaLabel} expanded view`}
+          >
+            <div className="media-lightbox__bar">
+              <span className="media-lightbox__label">
+                {gallery.length > 1 ? `${gallery.length} selected` : mediaLabel}
+              </span>
+              <div className="media-lightbox__actions">
+                <button
+                  type="button"
+                  className="media-lightbox__btn"
+                  onClick={downloadMedia}
+                  title="Download"
+                  aria-label="Download"
+                >
+                  <Download size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="media-lightbox__btn"
+                  onClick={() => setExpanded(false)}
+                  title="Close"
+                  aria-label="Close expanded view"
+                >
+                  <X size={17} />
+                </button>
+              </div>
+            </div>
+            <div className="media-lightbox__stage media-lightbox__stage--grid">
+              {gallery.map((item) => (
+                <figure className="media-lightbox__tile" key={`${item.url}-${item.label}`}>
+                  {item.video ? (
+                    <video src={item.url} muted loop playsInline preload="metadata" />
+                  ) : (
+                    <img src={item.url} alt={item.label} />
+                  )}
+                  <figcaption>{item.label}</figcaption>
+                </figure>
+              ))}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -157,6 +157,7 @@ export function GenerationPanel() {
         {
           previewUrl: media.url,
           mediaKind: media.kind,
+          mediaAspect: media.aspect,
           title: media.kind === 'video' ? 'Video' : 'Image',
           label: file.name.replace(/\.[^.]+$/, '').slice(0, 22).toUpperCase(),
         },
@@ -164,7 +165,7 @@ export function GenerationPanel() {
       );
       if (refId) {
         onConnect({ source: refId, target: node.id, sourceHandle: null, targetHandle: null });
-        addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload' });
+        addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload', aspect: media.aspect });
         setSelected(node.id);
       }
     } catch (error) {

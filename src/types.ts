@@ -41,6 +41,10 @@ export interface CanvasNodeData extends Record<string, unknown> {
   error?: string;
   lastRun?: number;
   outputHistory?: Array<{ url: string; kind: OutputKind; at: number; seed?: number }>;
+  /** Width / height of an uploaded original, so the card can keep its proportion. */
+  mediaAspect?: number;
+  /** Tag applied to a group frame and inherited by every media asset inside. */
+  tag?: AssetTag;
   shape?: ShapeKind;
   touched?: boolean;
   variant?: 'sticky' | 'text';
@@ -76,7 +80,22 @@ export interface CanvasAsset {
   name: string;
   source: 'upload' | 'generated';
   createdAt: number;
+  aspect?: number;
 }
+
+/** Colour labels for the asset library, stored by URL so shelf and canvas copies share one tag. */
+export type AssetTag = 'cyan' | 'blue' | 'purple' | 'orange' | 'yellow';
+
+/** The least an asset needs to be dropped on the canvas or wired into a new node. */
+export interface AssetMediaInput {
+  url: string;
+  kind: 'image' | 'video';
+  name: string;
+  aspect?: number;
+}
+
+/** What "Reference and connect to…" can create. Timeline is reserved for a later release. */
+export type AssetConnectTarget = 'text' | 'image' | 'video' | 'timeline';
 
 export interface CanvasComment {
   id: string;

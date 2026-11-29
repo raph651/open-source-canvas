@@ -37,6 +37,7 @@ The [live demo](https://raph651.github.io/open-source-canvas/) is for looking ar
 - **Boards, not workflows.** Prompt, Image, Model, Output and Note nodes with typed connections. Templates for a music video, a marketing film, a recreate and more.
 - **`@` references.** Write "@Avatar opens @Product" in a prompt and it points at those reference nodes.
 - **Every render kept.** Each node has a History strip; batch renders get their own seeds.
+- **An asset library.** The **Assets** button opens a left dock for everything on the board or the whole shelf: search, filters, tags, grid/list views, click-to-preview with a canvas focus and zoom, and multi-select actions to download, delete, duplicate to canvas, or wire the selection into a new Text, Image or Video node. Each card also has a **…** menu for duplicate, connect, rename, download and delete.
 - **Chains.** An image from one node becomes the next node's reference or first frame.
 - **Queue, progress and cancel.** A **Queue** button shows what ComfyUI is rendering and what is waiting, with the current step (`Rendering · step 12 of 20`) on the panel and on the node, and a cancel button on each job. Jobs from the ComfyUI page show up too. [How it works](docs/COMFYUI_RUNTIME.md#queue-progress-and-cancel).
 - **Teamwork.** Comments and reactions that pin to nodes, plus an optional room (`npm run room`) that syncs a board.

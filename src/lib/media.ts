@@ -1,11 +1,29 @@
 import { ComfyClient } from './comfy';
 import { useSettingsStore } from '../store/useSettingsStore';
-import { fileToDataUrl } from './image';
+import { fileToDataUrl, imageAspect } from './image';
 
 export interface NodeMedia {
   url: string;
   kind: 'image' | 'video';
+  /** Natural width / height, used by reference cards to keep the original proportion. */
+  aspect?: number;
   sessionOnly?: boolean;
+}
+
+function videoAspect(file: File): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    const video = document.createElement('video');
+    const objectUrl = URL.createObjectURL(file);
+    const done = (value?: number) => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(value);
+    };
+    video.preload = 'metadata';
+    video.onloadedmetadata = () =>
+      done(video.videoHeight ? video.videoWidth / video.videoHeight : undefined);
+    video.onerror = () => done();
+    video.src = objectUrl;
+  });
 }
 
 /**
@@ -15,10 +33,12 @@ export interface NodeMedia {
  */
 export async function fileToNodeMedia(file: File): Promise<NodeMedia> {
   if (file.type.startsWith('image/')) {
-    return { url: await fileToDataUrl(file), kind: 'image' };
+    const url = await fileToDataUrl(file);
+    return { url, kind: 'image', aspect: await imageAspect(url) };
   }
 
   if (file.type.startsWith('video/')) {
+    const aspect = await videoAspect(file);
     if (file.size > 150_000_000) {
       throw new Error('Video is over 150 MB — use a shorter clip');
     }
@@ -34,12 +54,13 @@ export async function fileToNodeMedia(file: File): Promise<NodeMedia> {
             type: 'input',
           }),
           kind: 'video',
+          aspect,
         };
       } catch {
         // Fall through to a session-only object URL.
       }
     }
-    return { url: URL.createObjectURL(file), kind: 'video', sessionOnly: true };
+    return { url: URL.createObjectURL(file), kind: 'video', aspect, sessionOnly: true };
   }
 
   throw new Error('Use an image or video file');

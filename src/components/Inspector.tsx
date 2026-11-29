@@ -55,10 +55,11 @@ export function Inspector() {
       updateNodeData(node.id, {
         previewUrl: media.url,
         mediaKind: media.kind,
+        mediaAspect: media.aspect,
         label: file.name.replace(/\.[^.]+$/, '').slice(0, 22).toUpperCase(),
         title: media.kind === 'video' ? 'Video' : 'Image',
       });
-      addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload' });
+      addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload', aspect: media.aspect });
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error));
     }
