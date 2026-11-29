@@ -4,8 +4,16 @@ All notable changes to Open Source Canvas. Newest first. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
 ### Changed
-- **Ambient, glossy canvas.** The board uses a near-white gloss with darker dots, a fine grain texture and a slow accent aurora. The top bar is a set of floating glass islands with an animated border beam, live status pulses, polished tooltips and a responsive icon-only mobile mode.
+- **A calmer board that follows the theme.** The canvas is a soft grey with light, widely spaced dots in Bright mode, and near-black with light-grey dots in Night mode, instead of bright white with dense dark dots. Card titles, outlines and controls switch ink with the theme. The top bar is a set of floating islands with an animated border beam, live status pulses, polished tooltips and a responsive icon-only mobile mode.
+- **Consistent sizes across the chrome.** The top-bar islands, bottom toolbar and zoom control share one scale: 1px borders, the same corner radii, 36px controls, 13px labels and 16px icons.
+- **Readable generation cards.** Text inside a card uses one font and one scale (13px title, 12px prompt, 11px settings), so the settings row is no longer monospace and the Generate button is easier to hit. `@` reference chips in a prompt show the whole name (Actor, Car, Scene) instead of being cut off.
+- **Selecting a generation card** opens its prompt directly under the image, as one card with a single outline.
+- **Drag-selection picks everything it touches.** A selection box no longer has to cover a whole card. The box drawn around a multi-selection hugs the cards and their labels, with more room at the sides, and fades in instead of popping.
+- **Group frames fit their cards.** Creating a group, refitting it and every Layout option leave even padding around the cards including their labels, and even gaps between them; an open prompt panel or an old saved size no longer makes the frame too tall. A new group frame fades in.
+- **Marketing Studio opens with its cards spaced apart.** Its portrait references no longer overlap.
 - **Reference and media nodes.** Photos and videos keep their native aspect ratio, show their name above a square media card, and get a hover-only black outline. Clicking one highlights it, animates its wires, and no longer opens the inspector. Tags are available from the top-right; the connect plus only appears on hover or selection.
 - **Media actions and selection.** One black banner above the primary selection offers Expand, Download, Group and generation settings. Expand opens the selected media in a centered grid; multi-select draws an automatic frame around the visible cards. Alignment guides snap nodes magnetically to nearby edges and centres.
 - **Groups.** Groups are named `Collection 01`, `Collection 02`, etc., and can be renamed. A group tag applies to every member asset; the group banner contains Ungroup and Layout controls; layouts include Grid, Auto (which preserves an existing row or column), Arrange horizontally and Arrange vertically. The frame can be resized independently from its children, nodes dragged outside leave the group, and nodes dragged back inside rejoin it. Groups do not open the inspector.
@@ -17,6 +25,8 @@ All notable changes to Open Source Canvas. Newest first. The format follows [Kee
 - **The Models page is simpler.** One title, grouped Local and API, the run-time estimate and a single action per model ("Use model", or "Install" when ComfyUI cannot find its files).
 
 ### Fixed
+- **Clicking below a generation card no longer opens its prompt.** A media card used to keep an invisible, clickable area below the image after being resized with its prompt open.
+- **Selecting several cards draws one line per card.** The extra outline and the dotted inner rectangle are gone.
 - **Asset library edits stick.** Changing a colour tag in the **…** menu updates the card mark and the active swatch immediately; renaming updates the shelf record, the canvas node title and label, and its `@` mention; downloading from the card menu or a multi-selection starts inside the click gesture so browsers keep the file.
 - **The canvas top bar fits on narrow screens.** Controls collapse to icons and the overflow is clipped instead of letting the browser scroll the canvas sideways, so the asset dock stays at the left edge on phones.
 - **A render no longer spins forever when ComfyUI closes.** If ComfyUI cannot be reached for 20 seconds during a render, or forgets the job (it restarted, or the job was removed elsewhere), the node fails with a message saying so instead of waiting for the timeout.
