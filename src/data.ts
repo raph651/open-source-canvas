@@ -287,12 +287,12 @@ function buildProductFilm() {
     duration: 6,
     outputUrl: asset('templates/product-film/preview.mp4'),
     outputKind: 'video',
+    label: 'LTX_2.5_001',
     status: 'done',
   });
-  const out = node(`${p}-out`, 'output', 920, 240, { title: 'Launch cut' });
   return {
-    nodes: [ref, image, video, out],
-    edges: [makeEdge(ref.id, image.id), makeEdge(image.id, video.id), makeEdge(video.id, out.id)],
+    nodes: [ref, image, video],
+    edges: [makeEdge(ref.id, image.id), makeEdge(image.id, video.id)],
   };
 }
 
@@ -319,16 +319,15 @@ function buildMotionStudy() {
     duration: 5,
     outputUrl: asset('templates/motion-study/preview.mp4'),
     outputKind: 'video',
+    label: 'LTX_2.5_001',
     status: 'done',
   });
-  const out = node(`${p}-out`, 'output', 920, 300, { title: 'Loop master' });
   return {
-    nodes: [prompt, key, motion, out],
+    nodes: [prompt, key, motion],
     edges: [
       makeEdge(prompt.id, key.id),
       makeEdge(prompt.id, motion.id),
       makeEdge(key.id, motion.id),
-      makeEdge(motion.id, out.id),
     ],
   };
 }
@@ -360,16 +359,15 @@ function buildCharacterLoop() {
     duration: 6,
     outputUrl: asset('templates/character-loop/preview.mp4'),
     outputKind: 'video',
+    label: 'LTX_2.5_001',
     status: 'done',
   });
-  const out = node(`${p}-out`, 'output', 920, 270, { title: 'Scene 04' });
   return {
-    nodes: [ref, prompt, image, video, out],
+    nodes: [ref, prompt, image, video],
     edges: [
       makeEdge(ref.id, image.id),
       makeEdge(prompt.id, image.id),
       makeEdge(image.id, video.id),
-      makeEdge(video.id, out.id),
     ],
   };
 }
@@ -405,16 +403,15 @@ function buildObjectsSwap() {
     duration: 6,
     outputUrl: asset('templates/objects-swap/generation.mp4'),
     outputKind: 'video',
+    label: 'LTX_2.5_001',
     status: 'done',
   });
-  const out = node(`${p}-out`, 'output', 860, 360, { title: 'Music Video' });
   return {
-    nodes: [actor, car, source, swap, out],
+    nodes: [actor, car, source, swap],
     edges: [
       makeEdge(actor.id, swap.id),
       makeEdge(car.id, swap.id),
       makeEdge(source.id, swap.id),
-      makeEdge(swap.id, out.id),
     ],
   };
 }
@@ -428,19 +425,19 @@ function buildMarketingStudio() {
     previewUrl: asset('templates/marketing-studio/reference.jpg'),
     mediaKind: 'image',
   });
-  const product = node(`${p}-product`, 'reference', 20, 360, {
+  const product = node(`${p}-product`, 'reference', 20, 520, {
     title: 'Product',
     label: 'PRODUCT',
     previewUrl: asset('templates/marketing-studio/product.jpg'),
     mediaKind: 'image',
   });
-  const avatar = node(`${p}-avatar`, 'reference', 20, 640, {
+  const avatar = node(`${p}-avatar`, 'reference', 20, 960, {
     title: 'Avatar',
     label: 'AVATAR',
     previewUrl: asset('templates/marketing-studio/avatar.jpg'),
     mediaKind: 'image',
   });
-  const image = node(`${p}-image`, 'model', 420, 260, {
+  const image = node(`${p}-image`, 'model', 440, 480, {
     title: 'Seedream 5.0 Pro',
     model: 'seedream-5.0-pro',
     prompt:
@@ -449,16 +446,15 @@ function buildMarketingStudio() {
     aspect: '3:4',
     outputUrl: asset('templates/marketing-studio/output.jpg'),
     outputKind: 'image',
+    label: 'Seedream_5.0_Pro_001',
     status: 'done',
   });
-  const out = node(`${p}-out`, 'output', 860, 360, { title: 'Image Output' });
   return {
-    nodes: [reference, product, avatar, image, out],
+    nodes: [reference, product, avatar, image],
     edges: [
       makeEdge(reference.id, image.id),
       makeEdge(product.id, image.id),
       makeEdge(avatar.id, image.id),
-      makeEdge(image.id, out.id),
     ],
   };
 }
@@ -494,16 +490,15 @@ function buildRecreate() {
     duration: 6,
     outputUrl: asset('templates/recreate/preview.mp4'),
     outputKind: 'video',
+    label: 'LTX_2.5_001',
     status: 'done',
   });
-  const out = node(`${p}-out`, 'output', 860, 360, { title: 'Video Output' });
   return {
-    nodes: [source, product, avatar, video, out],
+    nodes: [source, product, avatar, video],
     edges: [
       makeEdge(source.id, video.id),
       makeEdge(product.id, video.id),
       makeEdge(avatar.id, video.id),
-      makeEdge(video.id, out.id),
     ],
   };
 }
@@ -512,14 +507,14 @@ export const TEMPLATES: TemplateDef[] = [
   {
     id: 'product-film',
     name: 'Product film',
-    description: 'Still → motion → delivery. A four-node launch pipeline.',
+    description: 'Still → motion. A three-node launch pipeline.',
     tag: 'Commerce',
     accent: '#ff7a3d',
     previewSeed: 'product film can',
     previewUrl: asset('templates/product-film/preview.mp4'),
     previewKind: 'video',
     previewPoster: asset('templates/product-film/poster.jpg'),
-    nodeCount: 4,
+    nodeCount: 3,
     build: buildProductFilm,
   },
   {
@@ -532,7 +527,7 @@ export const TEMPLATES: TemplateDef[] = [
     previewUrl: asset('templates/motion-study/preview.mp4'),
     previewKind: 'video',
     previewPoster: asset('templates/motion-study/poster.jpg'),
-    nodeCount: 4,
+    nodeCount: 3,
     build: buildMotionStudy,
   },
   {
@@ -545,7 +540,7 @@ export const TEMPLATES: TemplateDef[] = [
     previewUrl: asset('templates/character-loop/preview.mp4'),
     previewKind: 'video',
     previewPoster: asset('templates/character-loop/poster.jpg'),
-    nodeCount: 5,
+    nodeCount: 4,
     build: buildCharacterLoop,
   },
   {
@@ -558,7 +553,7 @@ export const TEMPLATES: TemplateDef[] = [
     previewUrl: asset('templates/objects-swap/preview.mp4'),
     previewKind: 'video',
     previewPoster: asset('templates/objects-swap/preview.jpg'),
-    nodeCount: 5,
+    nodeCount: 4,
     build: buildObjectsSwap,
   },
   {
@@ -570,7 +565,7 @@ export const TEMPLATES: TemplateDef[] = [
     previewSeed: 'marketing studio product talent',
     previewUrl: asset('templates/marketing-studio/output.jpg'),
     previewKind: 'image',
-    nodeCount: 5,
+    nodeCount: 4,
     build: buildMarketingStudio,
   },
   {
@@ -583,7 +578,7 @@ export const TEMPLATES: TemplateDef[] = [
     previewUrl: asset('templates/recreate/preview.mp4'),
     previewKind: 'video',
     previewPoster: asset('templates/recreate/poster.jpg'),
-    nodeCount: 5,
+    nodeCount: 4,
     build: buildRecreate,
   },
 ];

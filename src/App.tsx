@@ -18,6 +18,12 @@ export default function App() {
   }, [accent]);
 
   useEffect(() => {
+    useCanvasStore.getState().cleanupTemplateOutputNodes();
+    useCanvasStore.getState().relaxGroupExtents();
+    useCanvasStore.getState().polishGroupNames();
+  }, []);
+
+  useEffect(() => {
     const remote = (import.meta.env.VITE_COMFY_BASE_URL as string | undefined)?.replace(/\/$/, '');
     if (!import.meta.env.PROD || !remote) return;
     const { baseUrl, setBaseUrl, useComfy, checkConnection } = useSettingsStore.getState();
@@ -68,6 +74,7 @@ export default function App() {
         order: state.order,
         templates: state.templates,
         assets: state.assets,
+        assetTags: state.assetTags,
         versions: state.versions,
         showPromo: state.showPromo,
       };

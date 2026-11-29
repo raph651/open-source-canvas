@@ -12,9 +12,12 @@ import { MODELS, MODEL_BY_ID, NODE_META, TEMPLATES, makeEdge } from '../data';
 import { getRuntimeProvider, type Provider } from '../lib/providers';
 import { abortAllNodeRuns, beginNodeRun, endNodeRun, useComfyQueue } from './useComfyQueue';
 import { mentionHandle } from '../lib/mentions';
+import { nodeBoxes } from '../lib/anchors';
 import { STATIC_DEMO } from '../lib/staticDemo';
 import { useSettingsStore } from './useSettingsStore';
 import type {
+  AssetMediaInput,
+  AssetTag,
   CanvasDoc,
   CanvasNode,
   CanvasAsset,
@@ -40,6 +43,8 @@ interface WorkspaceState {
   order: string[];
   templates: CanvasTemplate[];
   assets: CanvasAsset[];
+  /** Colour labels keyed by media URL, shared by shelf records and canvas nodes. */
+  assetTags: Record<string, AssetTag>;
   versions: CanvasVersion[];
   activeId: string | null;
   selectedId: string | null;
@@ -59,6 +64,35 @@ interface WorkspaceState {
   deleteTemplate: (id: string) => void;
   addAsset: (asset: Omit<CanvasAsset, 'id' | 'createdAt'>) => void;
   removeAsset: (id: string) => void;
+  removeAssets: (ids: string[]) => void;
+  renameAsset: (id: string, name: string) => void;
+  setAssetTag: (url: string, tag: AssetTag | null) => void;
+  setGroupTag: (groupId: string, tag: AssetTag | null) => void;
+  layoutGroup: (groupId: string, mode: 'grid' | 'auto' | 'horizontal' | 'vertical') => void;
+  resizeNode: (id: string, width: number, height: number) => void;
+  fitGroupToChildren: (groupId: string) => void;
+  detachNodeFromGroupIfOutside: (nodeId: string) => void;
+  attachNodeToGroupIfInside: (nodeId: string) => void;
+  relaxGroupExtents: () => void;
+  polishGroupNames: () => void;
+  /** Batch-remove nodes and their edges, keeping one undo step for the whole action. */
+  deleteNodes: (ids: string[]) => void;
+  /** Clear the rendered media on generation nodes without removing the node or its prompt. */
+  clearNodeOutputs: (ids: string[]) => void;
+  /** Drop the selected assets on the canvas as fresh reference nodes. */
+  addAssetDuplicates: (
+    items: AssetMediaInput[],
+    at: { x: number; y: number },
+    bounds?: { left: number; top: number; right: number; bottom: number },
+  ) => { x: number; y: number; onScreen: boolean } | undefined;
+  /** Reference the selected assets and wire them into a new text, image or video node. */
+  addAssetReferences: (
+    items: AssetMediaInput[],
+    target: 'text' | 'image' | 'video',
+    at: { x: number; y: number },
+    bounds?: { left: number; top: number; right: number; bottom: number },
+  ) => { x: number; y: number; onScreen: boolean } | undefined;
+
   saveVersion: (label?: string, silent?: boolean, canvasId?: string) => void;
   restoreVersion: (id: string) => void;
   deleteVersion: (id: string) => void;
@@ -112,10 +146,81 @@ interface WorkspaceState {
   saveNow: () => void;
   showToast: (message: string) => void;
   resetWorkspace: () => void;
+  cleanupTemplateOutputNodes: () => void;
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Fresh, unnamed generations get a stable model name: LTX-2.5 → LTX_2.5_001. */
+function defaultGeneratedName(modelName: string, nodes: CanvasNode[]): string {
+  const base =
+    modelName
+      .trim()
+      .replace(/[\s-]+/g, '_')
+      .replace(/[^A-Za-z0-9._]/g, '')
+      .replace(/_+/g, '_') || 'Generation';
+  const pattern = new RegExp(`^${escapeRegExp(base)}_(\d{3,})$`);
+  let highest = 0;
+  for (const node of nodes) {
+    const match = node.data.label?.trim().match(pattern);
+    if (match) highest = Math.max(highest, Number(match[1]));
+  }
+  return `${base}_${String(highest + 1).padStart(3, '0')}`;
+}
+
+
+/** Default group names read as curated collections rather than generic groups. */
+function nextCollectionName(nodes: CanvasNode[]): string {
+  let highest = 0;
+  for (const node of nodes) {
+    if (node.data.kind !== 'group') continue;
+    const match = node.data.title.trim().match(/^Collection (\d{2,})$/i);
+    if (match) highest = Math.max(highest, Number(match[1]));
+  }
+  return `Collection ${String(highest + 1).padStart(2, '0')}`;
+}
+
+const LEGACY_OUTPUT_TITLES = new Set([
+  'music video',
+  'video output',
+  'image output',
+  'launch cut',
+  'loop master',
+  'scene 04',
+]);
+
+/** Old template copies still carry a duplicate delivery node; the model card is the result now. */
+function stripTemplateOutputNodes(doc: CanvasDoc): CanvasDoc | null {
+  const outputIds = new Set(
+    doc.nodes
+      .filter(
+        (node) =>
+          node.data.kind === 'output' &&
+          LEGACY_OUTPUT_TITLES.has(node.data.title.trim().toLowerCase()),
+      )
+      .map((node) => node.id),
+  );
+  if (!outputIds.size) return null;
+  const upstreamIds = new Set(
+    doc.edges.filter((edge) => outputIds.has(edge.target)).map((edge) => edge.source),
+  );
+  let nodes = doc.nodes.filter((node) => !outputIds.has(node.id));
+  for (const id of upstreamIds) {
+    const upstream = nodes.find((node) => node.id === id);
+    if (upstream?.data.kind !== 'model' || upstream.data.label?.trim()) continue;
+    const label = defaultGeneratedName(upstream.data.title || 'Generation', nodes);
+    nodes = nodes.map((node) =>
+      node.id === id ? { ...node, data: { ...node.data, label } } : node,
+    );
+  }
+  return {
+    ...doc,
+    nodes,
+    edges: doc.edges.filter((edge) => !outputIds.has(edge.source) && !outputIds.has(edge.target)),
+    updatedAt: Date.now(),
+  };
 }
 
 function uid(): string {
@@ -147,6 +252,7 @@ interface Persisted {
   order: string[];
   templates: CanvasTemplate[];
   assets: CanvasAsset[];
+  assetTags?: Record<string, AssetTag>;
   versions: CanvasVersion[];
   showPromo: boolean;
 }
@@ -176,6 +282,10 @@ function loadPersisted(): Partial<Persisted> | null {
           if (node.data.title === 'Kino') node.data.title = 'LTX-Video 2B';
         }
       }
+    }
+    for (const doc of Object.values(parsed.docs)) {
+      const stripped = stripTemplateOutputNodes(doc);
+      if (stripped) Object.assign(doc, stripped);
     }
     // Boards saved while 0 was the default seed would pin every run to one cached image; make them random once.
     const seedResetKey = 'osc.seed-random.v1';
@@ -238,6 +348,185 @@ function withActiveDoc(
   updater: (doc: CanvasDoc) => CanvasDoc,
 ): Partial<WorkspaceState> {
   return state.activeId ? withDoc(state, state.activeId, updater) : {};
+}
+
+// Group frames fit their cards the same way everywhere (create, refit, layout):
+// each card's box includes the label drawn above media cards and uses the media's
+// native ratio, never a stale height or an open prompt panel. Padding and gaps are even.
+const GROUP_PAD = 24;
+const CARD_LABEL_ABOVE = 30;
+const GROUP_GAP = 24;
+// Side-by-side cards have no label between them, so give columns the same visual
+// space a row gets from gap + label.
+const GROUP_GAP_X = GROUP_GAP;
+const GROUP_PAD_X = GROUP_PAD;
+
+function cardLabelAbove(node: CanvasNode): number {
+  const kind = node.data.kind;
+  if (kind === 'reference') return CARD_LABEL_ABOVE;
+  if ((kind === 'model' || kind === 'output') && node.data.outputUrl) return CARD_LABEL_ABOVE;
+  return 0;
+}
+
+function cardSize(node: CanvasNode): { w: number; h: number } {
+  const styleWidth =
+    typeof node.style?.width === 'number'
+      ? node.style.width
+      : typeof node.style?.width === 'string'
+        ? Number.parseFloat(node.style.width)
+        : undefined;
+  const w =
+    node.measured?.width ?? node.width ?? (Number.isFinite(styleWidth) ? styleWidth : undefined) ?? 280;
+  const aspect = node.data.mediaAspect;
+  const usesAspect =
+    Boolean(aspect && aspect > 0) &&
+    (node.data.kind === 'reference' || node.data.kind === 'model' || node.data.kind === 'output');
+  return { w, h: usesAspect && aspect ? w / aspect : node.measured?.height ?? node.height ?? 220 };
+}
+
+/** Bounds of a set of cards including their labels, in the coordinates of their positions. */
+function cardsBounds(nodes: CanvasNode[]) {
+  const boxes = nodes.map((node) => {
+    const { w, h } = cardSize(node);
+    return { left: node.position.x, top: node.position.y - cardLabelAbove(node), right: node.position.x + w, bottom: node.position.y + h };
+  });
+  return {
+    minX: Math.min(...boxes.map((box) => box.left)),
+    minTop: Math.min(...boxes.map((box) => box.top)),
+    maxX: Math.max(...boxes.map((box) => box.right)),
+    maxY: Math.max(...boxes.map((box) => box.bottom)),
+  };
+}
+
+interface Box { x: number; y: number; w: number; h: number }
+
+function nodeBox(node: CanvasNode): Box {
+  const kind = node.data.kind;
+  const fallbackWidth = kind === 'model' ? 340 : kind === 'note' ? 300 : 280;
+  const fallbackHeight = kind === 'model' ? 390 : kind === 'reference' ? 310 : kind === 'note' ? 190 : 220;
+  return {
+    x: node.position.x,
+    y: node.position.y,
+    w: node.measured?.width ?? fallbackWidth,
+    h: node.measured?.height ?? fallbackHeight,
+  };
+}
+
+function boxesOverlap(a: Box, b: Box, pad = 26): boolean {
+  return !(
+    a.x + a.w + pad <= b.x ||
+    b.x + b.w + pad <= a.x ||
+    a.y + a.h + pad <= b.y ||
+    b.y + b.h + pad <= a.y
+  );
+}
+
+/** Scan outward from a desired spot until a node-sized box is clear of everything already on the board. */
+function findFreeSpot(
+  boxes: Box[],
+  desired: { x: number; y: number },
+  w: number,
+  h: number,
+  bounds?: { left: number; top: number; right: number; bottom: number },
+): { x: number; y: number } {
+  const step = 120;
+  const fitsBounds = (box: Box) =>
+    !bounds ||
+    (box.x >= bounds.left &&
+      box.y >= bounds.top &&
+      box.x + box.w <= bounds.right &&
+      box.y + box.h <= bounds.bottom);
+  for (let ring = 0; ring < 10; ring += 1) {
+    for (let dx = -ring; dx <= ring; dx += 1) {
+      for (let dy = -ring; dy <= ring; dy += 1) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+        // Prefer spots to the right and below the requested point over spots behind the asset panel.
+        const candidate = {
+          x: Math.max(24, desired.x + dx * step),
+          y: desired.y + dy * step,
+        };
+        const box: Box = { x: candidate.x, y: candidate.y, w, h };
+        if (!fitsBounds(box)) continue;
+        if (boxes.every((existing) => !boxesOverlap(box, existing))) return candidate;
+      }
+    }
+  }
+  // The viewport is full: place the new box below every existing node rather than stacking on one.
+  const lowest = boxes.reduce((bottom, box) => Math.max(bottom, box.y + box.h), -Infinity);
+  const fallback = {
+    x: Math.max(24, desired.x),
+    y: (Number.isFinite(lowest) ? Math.max(desired.y, lowest) : desired.y) + 60,
+  };
+  return fallback;
+}
+
+function assetLabel(name: string): string {
+  return name
+    .replace(/\.[a-z0-9]{2,5}$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .trim()
+    .slice(0, 22)
+    .toUpperCase() || 'ASSET';
+}
+
+function referenceNodeFor(item: AssetMediaInput, position: { x: number; y: number }): CanvasNode {
+  return {
+    id: uid(),
+    type: 'canvas',
+    position,
+    data: {
+      kind: 'reference',
+      title: item.kind === 'video' ? 'Video' : 'Image',
+      status: 'idle',
+      previewUrl: item.url,
+      mediaKind: item.kind,
+      mediaAspect: item.aspect,
+      label: assetLabel(item.name),
+    },
+  };
+}
+
+function assetTargetNode(
+  target: 'text' | 'image' | 'video',
+  items: AssetMediaInput[],
+  position: { x: number; y: number },
+): CanvasNode {
+  if (target === 'text') {
+    const note = items
+      .map((item) => `@${mentionHandle(item.name.replace(/\.[a-z0-9]{2,5}$/i, ''))} — ${item.name}`)
+      .join('\n');
+    return {
+      id: uid(),
+      type: 'canvas',
+      position,
+      data: {
+        kind: 'note',
+        title: 'Text',
+        status: 'idle',
+        variant: 'text',
+        note,
+      },
+    };
+  }
+  const model = MODEL_BY_ID[target === 'image' ? 'sd-turbo' : 'ltx-video-2b'];
+  return {
+    id: uid(),
+    type: 'canvas',
+    position,
+    data: {
+      kind: 'model',
+      title: target === 'image' ? 'Image Generation' : 'Video Generation',
+      status: 'idle',
+      model: model.id,
+      prompt: '',
+      aspect: target === 'image' ? '1:1' : '16:9',
+      duration: 4,
+      resolution: model.resolutions?.[0] ?? (target === 'image' ? '512' : '480p'),
+      batch: 1,
+      generateAudio: target === 'video',
+      touched: false,
+    },
+  };
 }
 
 function upstreamIds(doc: CanvasDoc, start: string[]): Set<string> {
@@ -318,6 +607,7 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
   order: initialOrder,
   templates: persisted?.templates ?? [],
   assets: persisted?.assets ?? [],
+  assetTags: persisted?.assetTags ?? {},
   versions: persisted?.versions ?? [],
   activeId: null,
   selectedId: null,
@@ -485,6 +775,553 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
       savedAt: Date.now(),
     }));
     get().showToast('Asset removed from the shelf');
+  },
+
+  removeAssets: (ids) => {
+    if (!ids.length) return;
+    const removing = new Set(ids);
+    set((state) => ({
+      assets: state.assets.filter((asset) => !removing.has(asset.id)),
+      savedAt: Date.now(),
+    }));
+  },
+
+  renameAsset: (id, name) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    set((state) => ({
+      assets: state.assets.map((asset) =>
+        asset.id === id ? { ...asset, name: trimmed } : asset,
+      ),
+      savedAt: Date.now(),
+    }));
+  },
+
+  setAssetTag: (url, tag) => {
+    set((state) => {
+      const next = { ...state.assetTags };
+      if (tag) next[url] = tag;
+      else delete next[url];
+      return { assetTags: next, savedAt: Date.now() };
+    });
+  },
+
+  setGroupTag: (groupId, tag) => {
+    set((state) => {
+      const doc = activeDoc(state);
+      if (!doc) return {};
+      const group = doc.nodes.find((node) => node.id === groupId && node.data.kind === 'group');
+      if (!group) return {};
+      const urls = new Set<string>();
+      const visit = (parentId: string) => {
+        for (const node of doc.nodes) {
+          if (node.parentId !== parentId) continue;
+          if (node.data.previewUrl) urls.add(node.data.previewUrl);
+          if ((node.data.kind === 'model' || node.data.kind === 'output') && node.data.outputUrl) {
+            urls.add(node.data.outputUrl);
+          }
+          visit(node.id);
+        }
+      };
+      visit(groupId);
+      const assetTags = { ...state.assetTags };
+      for (const url of urls) {
+        if (tag) assetTags[url] = tag;
+        else delete assetTags[url];
+      }
+      return {
+        docs: {
+          ...state.docs,
+          [doc.id]: {
+            ...doc,
+            nodes: doc.nodes.map((node) =>
+              node.id === groupId
+                ? { ...node, data: { ...node.data, tag: tag ?? undefined } }
+                : node,
+            ),
+            updatedAt: Date.now(),
+          },
+        },
+        assetTags,
+        savedAt: Date.now(),
+      };
+    });
+  },
+
+  clearNodeOutputs: (ids) => {
+    if (!ids.length) return;
+    const removing = new Set(ids);
+    const state = get();
+    state.snapshotHistory('assets');
+    set((current) =>
+      withActiveDoc(current, (active) => ({
+        ...active,
+        nodes: active.nodes.map((node) =>
+          removing.has(node.id)
+            ? {
+                ...node,
+                data: {
+                  ...node.data,
+                  outputUrl: undefined,
+                  outputKind: undefined,
+                  outputHistory: undefined,
+                  outputSeed: undefined,
+                  lastRun: undefined,
+                  status: 'idle',
+                  error: undefined,
+                },
+              }
+            : node,
+        ),
+      })),
+    );
+  },
+
+  deleteNodes: (ids) => {
+    if (!ids.length) return;
+    const removing = new Set(ids);
+    const state = get();
+    const doc = activeDoc(state);
+    if (!doc) return;
+    // Groups take their children with them, matching the single-node delete behaviour.
+    for (const node of doc.nodes) {
+      if (node.parentId && removing.has(node.parentId)) removing.add(node.id);
+    }
+    state.snapshotHistory('assets');
+    set((current) =>
+      withActiveDoc(current, (active) => ({
+        ...active,
+        nodes: active.nodes.filter((node) => !removing.has(node.id)),
+        edges: active.edges.filter(
+          (edge) => !removing.has(edge.source) && !removing.has(edge.target),
+        ),
+      })),
+    );
+    set((current) => ({
+      selectedId: current.selectedId && removing.has(current.selectedId) ? null : current.selectedId,
+      selectedIds: current.selectedIds.filter((id) => !removing.has(id)),
+    }));
+  },
+
+  addAssetDuplicates: (items, at, bounds) => {
+    if (!items.length) return;
+    const state = get();
+    const doc = activeDoc(state);
+    if (!doc) return;
+    state.snapshotHistory('assets');
+    const columns = Math.min(items.length, 3);
+    const rows = Math.ceil(items.length / columns);
+    const occupied = doc.nodes.map(nodeBox);
+    const created: CanvasNode[] = [];
+    items.forEach((item, index) => {
+      const desired = {
+        x: at.x + (index % columns) * 300 - ((columns - 1) * 300) / 2,
+        y: at.y + Math.floor(index / columns) * 320 - ((rows - 1) * 320) / 2,
+      };
+      const position = findFreeSpot(occupied, desired, 280, 310, bounds);
+      const node = referenceNodeFor(item, position);
+      created.push(node);
+      occupied.push({ ...position, w: 280, h: 310 });
+    });
+    set((current) =>
+      withActiveDoc(current, (active) => ({
+        ...active,
+        nodes: [...active.nodes, ...created],
+      })),
+    );
+    set({ selectedId: null, selectedIds: [] });
+    get().showToast(
+      `${created.length} asset${created.length === 1 ? '' : 's'} duplicated to canvas`,
+    );
+    const center = created.reduce(
+      (sum, node) => ({ x: sum.x + node.position.x, y: sum.y + node.position.y }),
+      { x: 0, y: 0 },
+    );
+    const minX = Math.min(...created.map((node) => node.position.x));
+    const minY = Math.min(...created.map((node) => node.position.y));
+    const maxX = Math.max(...created.map((node) => node.position.x)) + 280;
+    const maxY = Math.max(...created.map((node) => node.position.y)) + 310;
+    const onScreen = bounds
+      ? minX >= bounds.left && minY >= bounds.top && maxX <= bounds.right && maxY <= bounds.bottom
+      : true;
+    return { x: center.x / created.length + 140, y: center.y / created.length + 155, onScreen };
+  },
+
+  addAssetReferences: (items, target, at, bounds) => {
+    if (!items.length) return;
+    const state = get();
+    const doc = activeDoc(state);
+    if (!doc) return;
+    state.snapshotHistory('assets');
+    const referenceWidth = 280;
+    const columnGap = 80;
+    // Two columns keep a handful of references compact enough to sit beside the new node.
+    const columns = items.length > 1 ? 2 : 1;
+    const rows = Math.ceil(items.length / columns);
+    const refGridWidth = columns * referenceWidth + (columns - 1) * 40;
+    const blockWidth = refGridWidth + columnGap + 340;
+    const blockHeight = Math.max(390, rows * 310 + (rows - 1) * 20);
+    // Keep the whole new cluster together: references on the left, the new target node on the right.
+    const block = findFreeSpot(
+      doc.nodes.map(nodeBox),
+      { x: at.x - blockWidth / 2, y: at.y - blockHeight / 2 },
+      blockWidth,
+      blockHeight,
+      bounds,
+    );
+    const targetPosition = {
+      x: block.x + refGridWidth + columnGap,
+      y: block.y + (blockHeight - 390) / 2,
+    };
+    const targetNode = assetTargetNode(target, items, targetPosition);
+    const referenced = items.map((item, index) =>
+      referenceNodeFor(item, {
+        x: block.x + (index % columns) * (referenceWidth + 40),
+        y: block.y + Math.floor(index / columns) * 330,
+      }),
+    );
+    // Only model and output nodes carry target handles, so a text card is placed next to its
+    // references rather than pretending an edge can land on it.
+    const edges =
+      target === 'text'
+        ? []
+        : referenced.map((reference) => makeEdge(reference.id, targetNode.id));
+    set((current) =>
+      withActiveDoc(current, (active) => ({
+        ...active,
+        nodes: [...active.nodes, ...referenced, targetNode],
+        edges: [...active.edges, ...edges],
+      })),
+    );
+    set({ selectedId: null, selectedIds: [] });
+    get().showToast(
+      target === 'text'
+        ? `Text node added with ${items.length} reference${items.length === 1 ? '' : 's'}`
+        : `${items.length} reference${items.length === 1 ? '' : 's'} connected to a new ${target === 'image' ? 'Image' : 'Video'} node`,
+    );
+    const onScreen = bounds
+      ? block.x >= bounds.left &&
+        block.y >= bounds.top &&
+        block.x + blockWidth <= bounds.right &&
+        block.y + blockHeight <= bounds.bottom
+      : true;
+    return { x: block.x + blockWidth / 2, y: block.y + blockHeight / 2, onScreen };
+  },
+
+  layoutGroup: (groupId, mode) => {
+    const state = get();
+    const doc = activeDoc(state);
+    if (!doc) return;
+    const group = doc.nodes.find((node) => node.id === groupId && node.data.kind === 'group');
+    if (!group) return;
+    const children = doc.nodes.filter((node) => node.parentId === groupId);
+    if (!children.length) return;
+    state.snapshotHistory('layout');
+    const gap = GROUP_GAP;
+    const gapX = GROUP_GAP_X;
+    const pad = GROUP_PAD;
+    const padX = GROUP_PAD_X;
+    // Each item carries its label height so labels never collide with the card above.
+    const sized = children.map((node) => ({ node, ...cardSize(node), label: cardLabelAbove(node) }));
+    const positions = new Map<string, { x: number; y: number }>();
+    let width = 0;
+    let height = 0;
+    // Auto layout respects an already-tidy single row or column instead of flipping it.
+    let effectiveMode = mode;
+    if (mode === 'auto') {
+      const xs = sized.map((item) => item.node.position.x);
+      const ys = sized.map((item) => item.node.position.y);
+      const xSpread = Math.max(...xs) - Math.min(...xs);
+      const ySpread = Math.max(...ys) - Math.min(...ys);
+      if (xSpread <= 2 && ySpread > 2) effectiveMode = 'vertical';
+      else if (ySpread <= 2 && xSpread > 2) effectiveMode = 'horizontal';
+    }
+    if (effectiveMode === 'horizontal') {
+      const label = Math.max(...sized.map((item) => item.label));
+      let cursor = padX;
+      for (const item of sized) {
+        positions.set(item.node.id, { x: cursor, y: pad + label });
+        cursor += item.w + gapX;
+      }
+      width = padX * 2 + sized.reduce((sum, item) => sum + item.w, 0) + gapX * (sized.length - 1);
+      height = pad * 2 + label + Math.max(...sized.map((item) => item.h));
+    } else if (effectiveMode === 'vertical') {
+      let cursor = pad;
+      for (const item of sized) {
+        positions.set(item.node.id, { x: padX, y: cursor + item.label });
+        cursor += item.label + item.h + gap;
+      }
+      width = padX * 2 + Math.max(...sized.map((item) => item.w));
+      height = cursor - gap + pad;
+    } else {
+      const columns =
+        effectiveMode === 'grid' ? Math.min(2, sized.length) : Math.min(sized.length, Math.ceil(Math.sqrt(sized.length)));
+      const rows = Math.ceil(sized.length / columns);
+      const colWidths = Array.from({ length: columns }, () => 0);
+      const rowLabels = Array.from({ length: rows }, () => 0);
+      const rowHeights = Array.from({ length: rows }, () => 0);
+      sized.forEach((item, index) => {
+        const column = index % columns;
+        const row = Math.floor(index / columns);
+        colWidths[column] = Math.max(colWidths[column], item.w);
+        rowLabels[row] = Math.max(rowLabels[row], item.label);
+        rowHeights[row] = Math.max(rowHeights[row], item.h);
+      });
+      const colX = [padX];
+      for (let index = 1; index < columns; index += 1) {
+        colX[index] = colX[index - 1] + colWidths[index - 1] + gapX;
+      }
+      const rowY = [pad];
+      for (let index = 1; index < rows; index += 1) {
+        rowY[index] = rowY[index - 1] + rowLabels[index - 1] + rowHeights[index - 1] + gap;
+      }
+      sized.forEach((item, index) => {
+        const row = Math.floor(index / columns);
+        positions.set(item.node.id, { x: colX[index % columns], y: rowY[row] + rowLabels[row] });
+      });
+      width = padX * 2 + colWidths.reduce((sum, value) => sum + value, 0) + gapX * (columns - 1);
+      height =
+        pad * 2 +
+        rowLabels.reduce((sum, value) => sum + value, 0) +
+        rowHeights.reduce((sum, value) => sum + value, 0) +
+        gap * (rows - 1);
+    }
+    set((current) => ({
+      docs: {
+        ...current.docs,
+        [doc.id]: {
+          ...doc,
+          nodes: doc.nodes.map((node) =>
+            positions.has(node.id)
+              ? { ...node, position: positions.get(node.id)! }
+              : node.id === groupId
+                ? { ...node, width, height, style: { ...node.style, width, height } }
+                : node,
+          ),
+          updatedAt: Date.now(),
+        },
+      },
+      savedAt: Date.now(),
+    }));
+  },
+
+  resizeNode: (id, width, height) => {
+    set((state) => {
+      const doc = activeDoc(state);
+      if (!doc) return {};
+      const target = doc.nodes.find((node) => node.id === id);
+      const isGroup = target?.data.kind === 'group';
+      return {
+        docs: {
+          ...state.docs,
+          [doc.id]: {
+            ...doc,
+            nodes: doc.nodes.map((node) => {
+              if (node.id === id) {
+                return { ...node, width, height, style: { ...node.style, width, height } };
+              }
+              // Group children must not be clamped/moved when the frame is resized.
+              if (isGroup && node.parentId === id) return { ...node, extent: undefined };
+              return node;
+            }),
+            updatedAt: Date.now(),
+          },
+        },
+        savedAt: Date.now(),
+      };
+    });
+  },
+
+  fitGroupToChildren: (groupId) => {
+    set((state) => {
+      const doc = activeDoc(state);
+      if (!doc) return {};
+      const group = doc.nodes.find((node) => node.id === groupId && node.data.kind === 'group');
+      if (!group) return {};
+      const children = doc.nodes.filter((node) => node.parentId === groupId);
+      if (!children.length) return {};
+      const { minX, minTop, maxX, maxY } = cardsBounds(children);
+      const groupX = group.position.x + minX - GROUP_PAD_X;
+      const groupY = group.position.y + minTop - GROUP_PAD;
+      const width = maxX - minX + GROUP_PAD_X * 2;
+      const height = maxY - minTop + GROUP_PAD * 2;
+      return {
+        docs: {
+          ...state.docs,
+          [doc.id]: {
+            ...doc,
+            nodes: doc.nodes.map((node) => {
+              if (node.id === groupId) {
+                return {
+                  ...node,
+                  position: { x: groupX, y: groupY },
+                  width,
+                  height,
+                  style: { ...node.style, width, height },
+                };
+              }
+              if (node.parentId === groupId) {
+                return {
+                  ...node,
+                  extent: undefined,
+                  position: { x: node.position.x - minX + GROUP_PAD_X, y: node.position.y - minTop + GROUP_PAD },
+                };
+              }
+              return node;
+            }),
+            updatedAt: Date.now(),
+          },
+        },
+        savedAt: Date.now(),
+      };
+    });
+  },
+
+  relaxGroupExtents: () => {
+    set((state) => {
+      let changed = false;
+      const docs = { ...state.docs };
+      for (const [id, doc] of Object.entries(docs)) {
+        const groupIds = new Set(doc.nodes.filter((node) => node.data.kind === 'group').map((node) => node.id));
+        const nodes = doc.nodes.map((node) => {
+          if (node.extent && node.parentId && groupIds.has(node.parentId)) {
+            changed = true;
+            return { ...node, extent: undefined };
+          }
+          return node;
+        });
+        if (nodes !== doc.nodes) docs[id] = { ...doc, nodes };
+      }
+      return changed ? { docs, savedAt: Date.now() } : {};
+    });
+  },
+
+  detachNodeFromGroupIfOutside: (nodeId) => {
+    set((state) => {
+      const doc = activeDoc(state);
+      if (!doc) return {};
+      const node = doc.nodes.find((item) => item.id === nodeId);
+      if (!node?.parentId) return {};
+      const parent = doc.nodes.find((item) => item.id === node.parentId);
+      if (parent?.data.kind !== 'group') return {};
+      const boxes = nodeBoxes(doc.nodes);
+      const box = boxes.get(nodeId);
+      const groupBox = boxes.get(parent.id);
+      if (!box || !groupBox) return {};
+      const centerX = box.x + box.w / 2;
+      const centerY = box.y + box.h / 2;
+      const outside =
+        centerX < groupBox.x ||
+        centerX > groupBox.x + groupBox.w ||
+        centerY < groupBox.y ||
+        centerY > groupBox.y + groupBox.h;
+      if (!outside) return {};
+      return {
+        docs: {
+          ...state.docs,
+          [doc.id]: {
+            ...doc,
+            nodes: doc.nodes.map((item) =>
+              item.id === nodeId
+                ? {
+                    ...item,
+                    parentId: undefined,
+                    extent: undefined,
+                    position: { x: box.x, y: box.y },
+                  }
+                : item,
+            ),
+            updatedAt: Date.now(),
+          },
+        },
+        savedAt: Date.now(),
+      };
+    });
+  },
+
+  attachNodeToGroupIfInside: (nodeId) => {
+    set((state) => {
+      const doc = activeDoc(state);
+      if (!doc) return {};
+      const node = doc.nodes.find((item) => item.id === nodeId);
+      if (!node || node.parentId || node.data.kind === 'group') return {};
+      const boxes = nodeBoxes(doc.nodes);
+      const box = boxes.get(nodeId);
+      if (!box) return {};
+      const centerX = box.x + box.w / 2;
+      const centerY = box.y + box.h / 2;
+      const containingGroups = doc.nodes
+        .filter((item) => item.data.kind === 'group')
+        .map((groupNode) => ({ node: groupNode, box: boxes.get(groupNode.id) }))
+        .filter(({ box: groupBox }) =>
+          Boolean(
+            groupBox &&
+              centerX >= groupBox.x &&
+              centerX <= groupBox.x + groupBox.w &&
+              centerY >= groupBox.y &&
+              centerY <= groupBox.y + groupBox.h,
+          ),
+        )
+        .sort((a, b) => a.box!.w * a.box!.h - b.box!.w * b.box!.h);
+      const target = containingGroups[0];
+      if (!target?.box) return {};
+      const parent = target.node;
+      return {
+        docs: {
+          ...state.docs,
+          [doc.id]: {
+            ...doc,
+            nodes: doc.nodes.map((item) =>
+              item.id === nodeId
+                ? {
+                    ...item,
+                    parentId: parent.id,
+                    extent: undefined,
+                    position: { x: box.x - target.box!.x, y: box.y - target.box!.y },
+                  }
+                : item,
+            ),
+            updatedAt: Date.now(),
+          },
+        },
+        savedAt: Date.now(),
+      };
+    });
+  },
+
+  polishGroupNames: () => {
+    set((state) => {
+      let changed = false;
+      const docs = { ...state.docs };
+      for (const [id, doc] of Object.entries(docs)) {
+        const genericGroups = doc.nodes.filter(
+          (node) => node.data.kind === 'group' && node.data.title.trim().toLowerCase() === 'group',
+        );
+        if (!genericGroups.length) continue;
+        let highest = 0;
+        for (const node of doc.nodes) {
+          if (node.data.kind !== 'group') continue;
+          const match = node.data.title.trim().match(/^Collection (\d{2,})$/i);
+          if (match) highest = Math.max(highest, Number(match[1]));
+        }
+        const next = new Map<string, string>();
+        for (const group of genericGroups) {
+          highest += 1;
+          next.set(group.id, `Collection ${String(highest).padStart(2, '0')}`);
+        }
+        docs[id] = {
+          ...doc,
+          nodes: doc.nodes.map((node) =>
+            next.has(node.id)
+              ? { ...node, data: { ...node.data, title: next.get(node.id)! } }
+              : node,
+          ),
+          updatedAt: Date.now(),
+        };
+        changed = true;
+      }
+      return changed ? { docs, savedAt: Date.now() } : {};
+    });
   },
 
   saveVersion: (label = 'Manual snapshot', silent = false, canvasId) => {
@@ -1164,35 +2001,50 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
     const doc = activeDoc(state);
     if (!doc) return;
     const members = doc.nodes.filter(
-      (node) => state.selectedIds.includes(node.id) && node.data.kind !== 'group',
+      (node) =>
+        state.selectedIds.includes(node.id) &&
+        node.data.kind !== 'group' &&
+        !node.parentId,
     );
     if (members.length < 2) {
-      state.showToast('Select at least two nodes to group');
+      state.showToast(
+        doc.nodes.some((node) => state.selectedIds.includes(node.id) && node.parentId)
+          ? 'Those nodes are already in a group'
+          : 'Select at least two nodes to group',
+      );
       return;
     }
     state.snapshotHistory();
-    const paddingX = 42;
-    const paddingY = 66;
-    const minX = Math.min(...members.map((node) => node.position.x));
-    const minY = Math.min(...members.map((node) => node.position.y));
-    const maxX = Math.max(
-      ...members.map((node) => node.position.x + (node.measured?.width ?? 282)),
-    );
-    const maxY = Math.max(
-      ...members.map((node) => node.position.y + (node.measured?.height ?? 320)),
-    );
-    const groupX = minX - paddingX;
-    const groupY = minY - paddingY;
+    const bounds = cardsBounds(members);
+    const groupX = bounds.minX - GROUP_PAD_X;
+    const groupY = bounds.minTop - GROUP_PAD;
+    const groupWidth = bounds.maxX - bounds.minX + GROUP_PAD_X * 2;
+    const groupHeight = bounds.maxY - bounds.minTop + GROUP_PAD * 2;
     const groupId = uid();
+    const groupMediaUrls = members.flatMap((node) =>
+      node.data.previewUrl
+        ? [node.data.previewUrl]
+        : (node.data.kind === 'model' || node.data.kind === 'output') && node.data.outputUrl
+          ? [node.data.outputUrl]
+          : [],
+    );
+    const memberTags = groupMediaUrls
+      .map((url) => state.assetTags[url])
+      .filter((tag): tag is AssetTag => Boolean(tag));
+    const commonTag =
+      groupMediaUrls.length > 0 &&
+      memberTags.length === groupMediaUrls.length &&
+      new Set(memberTags).size === 1
+        ? memberTags[0]
+        : undefined;
     const groupNode: CanvasNode = {
       id: groupId,
       type: 'canvas',
       position: { x: groupX, y: groupY },
-      data: { kind: 'group', title: 'Group', status: 'idle' },
-      style: {
-        width: maxX - minX + paddingX * 2,
-        height: maxY - minY + paddingY + 34,
-      },
+      data: { kind: 'group', title: nextCollectionName(doc.nodes), status: 'idle', tag: commonTag },
+      width: groupWidth,
+      height: groupHeight,
+      style: { width: groupWidth, height: groupHeight },
       zIndex: -1,
       selectable: true,
       draggable: true,
@@ -1202,23 +2054,24 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
       memberIds.has(node.id)
         ? {
             ...node,
+            selected: false,
             parentId: groupId,
-            extent: 'parent' as const,
             position: { x: node.position.x - groupX, y: node.position.y - groupY },
           }
-        : node,
+        : { ...node, selected: false },
     );
     set((current) => ({
       docs: {
         ...current.docs,
         [doc.id]: {
           ...doc,
-          nodes: [groupNode, ...nodes],
+          nodes: [{ ...groupNode, selected: true }, ...nodes],
           updatedAt: Date.now(),
         },
       },
-      selectedIds: members.map((node) => node.id),
-      selectedId: members[0]?.id ?? null,
+      // Select the new frame, not its children, so Group cannot be fired again on them.
+      selectedIds: [groupId],
+      selectedId: groupId,
       savedAt: Date.now(),
     }));
     state.showToast(`Grouped ${members.length} nodes`);
@@ -1257,10 +2110,15 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
         )
         .filter((node) => node.id !== group.id);
     }
+    const selectedChildren = new Set(childIds);
     set((current) => ({
       docs: {
         ...current.docs,
-        [doc.id]: { ...doc, nodes, updatedAt: Date.now() },
+        [doc.id]: {
+          ...doc,
+          nodes: nodes.map((node) => ({ ...node, selected: selectedChildren.has(node.id) })),
+          updatedAt: Date.now(),
+        },
       },
       selectedIds: childIds,
       selectedId: childIds[0] ?? null,
@@ -1528,6 +2386,9 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
 
       const completedNode = get().docs[canvasId]?.nodes.find((node) => node.id === current.id);
       if (!completedNode) return false;
+      const generatedLabel =
+        completedNode.data.label?.trim() ||
+        defaultGeneratedName(model.name, get().docs[canvasId]?.nodes ?? []);
 
       // Every render stays in the strip, newest first, including selections made while rendering.
       const seenUrls = new Set<string>();
@@ -1545,6 +2406,7 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
         status: 'done',
         outputUrl: result.url,
         outputKind: result.kind,
+        label: generatedLabel,
         lastRun: Date.now(),
         outputHistory: renderHistory,
         outputSeed: result.seed,
@@ -1652,6 +2514,29 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
     toastTimer = setTimeout(() => set({ toast: null }), 3200);
   },
 
+  cleanupTemplateOutputNodes: () => {
+    set((state) => {
+      let changed = false;
+      const docs = { ...state.docs };
+      for (const [id, doc] of Object.entries(docs)) {
+        const stripped = stripTemplateOutputNodes(doc);
+        if (!stripped) continue;
+        docs[id] = stripped;
+        changed = true;
+      }
+      if (!changed) return {};
+      const active = state.activeId ? docs[state.activeId] : null;
+      return {
+        docs,
+        selectedId: active?.nodes.some((node) => node.id === state.selectedId)
+          ? state.selectedId
+          : null,
+        selectedIds: state.selectedIds.filter((id) => active?.nodes.some((node) => node.id === id)),
+        savedAt: Date.now(),
+      };
+    });
+  },
+
   resetWorkspace: () => {
     const fresh = initialExampleDocs();
     set({
@@ -1659,6 +2544,7 @@ export const useCanvasStore = create<WorkspaceState>((set, get) => ({
       order: fresh.map((doc) => doc.id),
       templates: [],
       assets: [],
+      assetTags: {},
       versions: [],
       activeId: null,
       selectedId: null,

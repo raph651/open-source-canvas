@@ -3,6 +3,7 @@ import { anchoredPoint, nodeAt, nodeBoxes, perimeterSlot, reactionPoint } from '
 import {
   Background,
   BackgroundVariant,
+  SelectionMode,
   ConnectionLineType,
   MarkerType,
   MiniMap,
@@ -71,9 +72,32 @@ import { THEME_LABEL, ThemeIcon } from './ThemeToggle';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { ACCENTS, getAccent } from '../lib/theme';
 import { fileToNodeMedia } from '../lib/media';
-import type { CanvasAsset, CanvasNodeData, CanvasStroke, ModelId, NodeKind, ShapeKind } from '../types';
+import type { AssetMediaInput, CanvasNode, CanvasNodeData, CanvasStroke, ModelId, NodeKind, ShapeKind } from '../types';
+
+// Media cards size from their aspect ratio. A stored height (left over from resizing
+// while the prompt composer was open) would keep an invisible, clickable block under the
+// image, so drop it before the nodes reach React Flow. Cached per node to keep identity.
+const intrinsicNodeCache = new WeakMap<CanvasNode, CanvasNode>();
+function withIntrinsicHeight(node: CanvasNode): CanvasNode {
+  const data = node.data;
+  const usesAspect =
+    node.height != null &&
+    Boolean(data?.mediaAspect && data.mediaAspect > 0) &&
+    (data?.kind === 'reference' || data?.kind === 'model' || data?.kind === 'output');
+  if (!usesAspect) return node;
+  let cached = intrinsicNodeCache.get(node);
+  if (!cached) {
+    cached = { ...node, height: undefined };
+    intrinsicNodeCache.set(node, cached);
+  }
+  return cached;
+}
+
 
 const nodeTypes: NodeTypes = { canvas: CanvasNodeView };
+
+/** Must match .assetlib in styles.css; used to keep new nodes out from under the dock. */
+const ASSET_PANEL_WIDTH = 416;
 
 /** Hearts in every colour, plus the quick reactions. */
 const REACTION_EMOJI = ['❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '🔥', '👍', '👏', '😂', '😮', '✨', '👀', '💯'];
@@ -130,6 +154,8 @@ function EditorCanvas() {
   const canRedo = useCanvasStore((state) => state.historyFuture.length > 0);
   const selectedIds = useCanvasStore((state) => state.selectedIds);
   const groupSelection = useCanvasStore((state) => state.groupSelection);
+  const detachNodeFromGroupIfOutside = useCanvasStore((state) => state.detachNodeFromGroupIfOutside);
+  const attachNodeToGroupIfInside = useCanvasStore((state) => state.attachNodeToGroupIfInside);
   const ungroupSelection = useCanvasStore((state) => state.ungroupSelection);
   const goDashboard = useCanvasStore((state) => state.goDashboard);
   const renameCanvas = useCanvasStore((state) => state.renameCanvas);
@@ -141,6 +167,8 @@ function EditorCanvas() {
   const onConnect = useCanvasStore((state) => state.onConnect);
   const addNode = useCanvasStore((state) => state.addNode);
   const addAsset = useCanvasStore((state) => state.addAsset);
+  const addAssetDuplicates = useCanvasStore((state) => state.addAssetDuplicates);
+  const addAssetReferences = useCanvasStore((state) => state.addAssetReferences);
   const run = useCanvasStore((state) => state.run);
   const cancelRun = useCanvasStore((state) => state.cancelRun);
   const running = useCanvasStore((state) => state.running);
@@ -180,17 +208,36 @@ function EditorCanvas() {
   const themePreference = useThemeStore((state) => state.preference);
   const toggleTheme = useThemeStore((state) => state.toggleTheme);
   const ignoreSelectionRef = useRef(false);
-  const renderedEdges = useMemo(
-    () =>
-      (doc?.edges ?? []).map((edge) => ({
+  const renderedEdges = useMemo(() => {
+    const flowingNodes = new Set([
+      ...(selectedIds ?? []),
+      ...(selectedId ? [selectedId] : []),
+    ]);
+    const seenPairs = new Set<string>();
+    return (doc?.edges ?? [])
+      .filter((edge) => {
+        const pair = `${edge.source}->${edge.target}`;
+        if (seenPairs.has(pair)) return false;
+        seenPairs.add(pair);
+        return true;
+      })
+      .map((edge) => {
+      const flowing = flowingNodes.has(edge.source) || flowingNodes.has(edge.target);
+      return {
         ...edge,
         type: 'default',
         animated: false,
-        style: { stroke: accent.soft, strokeWidth: 1.5 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: accent.soft, width: 16, height: 16 },
-      })),
-    [doc?.edges, accent],
-  );
+        className: flowing ? 'is-flowing' : undefined,
+        style: { stroke: flowing ? accent.color : accent.soft, strokeWidth: flowing ? 2 : 1.5 },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: flowing ? accent.color : accent.soft,
+          width: 16,
+          height: 16,
+        },
+      };
+    });
+  }, [doc?.edges, accent, selectedId, selectedIds]);
 
   // Clearing selection from a drop/add can be undone by React Flow emitting a
   // stale selection change for the node that was selected before. Ignore those
@@ -362,6 +409,8 @@ function EditorCanvas() {
   };
 
   const [tool, setTool] = useState<DockTool>('select');
+  const [alignmentGuides, setAlignmentGuides] = useState<{ x: number | null; y: number | null } | null>(null);
+  const alignmentSnapRef = useRef<{ id: string; dx: number; dy: number } | null>(null);
   const [shapeMenuOpen, setShapeMenuOpen] = useState(false);
   const [draftStroke, setDraftStroke] = useState<CanvasStroke | null>(null);
   const [canvasMenu, setCanvasMenu] = useState<{ x: number; y: number; flowX: number; flowY: number } | null>(null);
@@ -627,38 +676,138 @@ function EditorCanvas() {
     return () => window.removeEventListener('keydown', onKey);
   }, [run, saveNow, setSelected, undo, redo, copySelection, pasteClipboard, groupSelection, ungroupSelection, tool]);
 
-  const addAssetToCanvas = (asset: CanvasAsset, at?: { x: number; y: number }) => {
+  // The asset dock (and the preview card beside it) covers the left edge; read how far into the stage it reaches.
+  const liveAssetLeftInset = () => {
+    if (!assetsOpen || window.innerWidth <= 900) return 0;
+    const panel = document.querySelector<HTMLElement>('.assetlib');
+    let inset = panel ? panel.getBoundingClientRect().width : ASSET_PANEL_WIDTH;
+    const preview = document.querySelector<HTMLElement>('.asset-preview-card');
+    if (preview) inset = Math.max(inset, preview.getBoundingClientRect().right);
+    return inset;
+  };
+
+  // The asset library docks over the left edge, so new cards land in the middle of what is left.
+  const canvasCenterPoint = () => {
     const rect = stageRef.current?.getBoundingClientRect();
-    const base = at ?? (rect
-      ? screenToFlowPosition({
-          x: rect.left + rect.width / 2 - 140,
-          y: rect.top + rect.height / 2 - 110,
-        })
-      : { x: 280, y: 180 });
-    addNode('reference', base, undefined, {
+    if (!rect) return { x: 640, y: 380 };
+    const panel = liveAssetLeftInset();
+    return screenToFlowPosition({
+      x: rect.left + panel + (rect.width - panel) / 2,
+      y: rect.top + rect.height / 2,
+    });
+  };
+
+  const addAssetToCanvas = (asset: AssetMediaInput, at?: { x: number; y: number }) => {
+    const base = at ?? canvasCenterPoint();
+    addNode('reference', { x: base.x - 134, y: base.y - 120 }, undefined, {
       previewUrl: asset.url,
       mediaKind: asset.kind,
+      mediaAspect: asset.aspect,
       title: asset.kind === 'video' ? 'Video' : 'Image',
       label: asset.name.replace(/\.[^.]+$/, '').slice(0, 22).toUpperCase(),
     });
-    setAssetsOpen(false);
     clearSelection();
     showToast('Asset added to canvas');
+  };
+
+  const canvasVisibleBounds = () => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return undefined;
+    const panel = liveAssetLeftInset();
+    const topLeft = screenToFlowPosition({ x: rect.left + panel + 28, y: rect.top + 88 });
+    const bottomRight = screenToFlowPosition({ x: rect.right - 28, y: rect.bottom - 104 });
+    return {
+      left: topLeft.x,
+      top: topLeft.y,
+      right: bottomRight.x,
+      bottom: bottomRight.y,
+    };
+  };
+
+  const revealNewAssetNodes = (center: { x: number; y: number; onScreen: boolean } | undefined) => {
+    if (!center || center.onScreen) return;
+    // The library covers the left edge; bias the camera so a cluster that landed off screen comes back into view.
+    const shift = liveAssetLeftInset() / 2 / Math.max(zoom, 0.2);
+    void setCenter(center.x - shift, center.y, { zoom, duration: 380 });
+  };
+
+  const duplicateAssets = (items: AssetMediaInput[]) => {
+    revealNewAssetNodes(addAssetDuplicates(items, canvasCenterPoint(), canvasVisibleBounds()));
+  };
+
+  const connectAssets = (items: AssetMediaInput[], target: 'text' | 'image' | 'video') => {
+    revealNewAssetNodes(
+      addAssetReferences(items, target, canvasCenterPoint(), canvasVisibleBounds()),
+    );
+  };
+
+  // Clicking an asset card pans the board to its node. Wait a frame so a newly opened preview pane
+  // has its real width before working out where the visible middle of the canvas is.
+  const focusAssetNode = (nodeId: string) => {
+    window.requestAnimationFrame(() => {
+      const live = useCanvasStore.getState();
+      const liveDoc = live.activeId ? live.docs[live.activeId] : null;
+      const node = liveDoc?.nodes.find((item) => item.id === nodeId);
+      if (!liveDoc || !node) return;
+      let x = node.position.x;
+      let y = node.position.y;
+      let parentId = node.parentId;
+      const byId = new Map(liveDoc.nodes.map((item) => [item.id, item]));
+      while (parentId) {
+        const parent = byId.get(parentId);
+        if (!parent) break;
+        x += parent.position.x;
+        y += parent.position.y;
+        parentId = parent.parentId;
+      }
+      const width = node.measured?.width ?? 280;
+      const height = node.measured?.height ?? 300;
+      const leftInset = liveAssetLeftInset();
+      // Selecting an asset zooms in on its node; the preview card and the dock are excluded first.
+      const available = window.innerWidth - leftInset;
+      const fitZoom = Math.max(0.35, (available - 64) / Math.max(width, 1));
+      // Zoom toward the node, but take the room beside the preview into account. Never zoom out
+      // below the level the user already chose.
+      const preferredZoom = Math.min(2, Math.max(zoom, 1.5));
+      const targetZoom = Math.max(zoom, Math.min(preferredZoom, fitZoom));
+      const shift = leftInset / 2 / Math.max(targetZoom, 0.2);
+      void setCenter(x + width / 2 - shift, y + height / 2, {
+        zoom: targetZoom,
+        duration: 380,
+      });
+    });
   };
 
   const handleDrop = async (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     dragDepth.current = 0;
     setDragActive(false);
-    const assetId = event.dataTransfer.getData('application/x-framegraph-asset');
-    const asset = assetId
-      ? useCanvasStore.getState().assets.find((item) => item.id === assetId)
-      : undefined;
-    if (asset) {
+    // The docked library sits inside the stage; dropping back on it is not a canvas drop.
+    if ((event.target as Element | null)?.closest?.('.assetlib')) return;
+    const payload = event.dataTransfer.getData('application/x-framegraph-asset-item');
+    let item: AssetMediaInput | undefined;
+    if (payload) {
+      try {
+        const parsed = JSON.parse(payload) as Partial<AssetMediaInput>;
+        if (parsed.url && (parsed.kind === 'image' || parsed.kind === 'video')) {
+          item = { url: parsed.url, kind: parsed.kind, name: parsed.name ?? 'Asset' };
+        }
+      } catch {
+        // A malformed drag payload falls through to the older asset-id format.
+      }
+    }
+    if (!item) {
+      const assetId = event.dataTransfer.getData('application/x-framegraph-asset');
+      const asset = assetId
+        ? useCanvasStore.getState().assets.find((candidate) => candidate.id === assetId)
+        : undefined;
+      if (asset) item = { url: asset.url, kind: asset.kind, name: asset.name };
+    }
+    if (item) {
       const rect = stageRef.current?.getBoundingClientRect();
       if (rect) {
         const at = screenToFlowPosition({ x: event.clientX, y: event.clientY });
-        addAssetToCanvas(asset, at);
+        addAssetToCanvas(item, at);
       }
       return;
     }
@@ -685,10 +834,11 @@ function EditorCanvas() {
         addNode('reference', { x: base.x + index * 34, y: base.y + index * 24 }, undefined, {
           previewUrl: media.url,
           mediaKind: media.kind,
+          mediaAspect: media.aspect,
           label: file.name.replace(/\.[^.]+$/, '').slice(0, 22).toUpperCase(),
           title: media.kind === 'video' ? 'Video' : 'Image',
         }, false);
-        addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload' });
+        addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload', aspect: media.aspect });
         return 1;
       }),
     );
@@ -715,10 +865,11 @@ function EditorCanvas() {
           addNode('reference', { x: base.x + index * 34, y: base.y + index * 24 }, undefined, {
             previewUrl: media.url,
             mediaKind: media.kind,
+            mediaAspect: media.aspect,
             label: file.name.replace(/\.[^.]+$/, '').slice(0, 22).toUpperCase(),
             title: media.kind === 'video' ? 'Video' : 'Image',
           }, false);
-          addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload' });
+          addAsset({ url: media.url, kind: media.kind, name: file.name, source: 'upload', aspect: media.aspect });
           return 1;
         } catch (error) {
           showToast(error instanceof Error ? error.message : String(error));
@@ -851,6 +1002,55 @@ function EditorCanvas() {
   });
 
   const boxes = nodeBoxes(doc.nodes);
+  const primaryHasMedia = Boolean(
+    selectedNode &&
+      ((selectedNode.data.kind === 'reference' && selectedNode.data.previewUrl) ||
+        ((selectedNode.data.kind === 'model' || selectedNode.data.kind === 'output') &&
+          selectedNode.data.outputUrl)),
+  );
+  const selectionBounds = (() => {
+    if (selectedIds.length < 2) return null;
+    const stage = stageRef.current;
+    if (!stage) return null;
+    const stageRect = stage.getBoundingClientRect();
+    const rects: Array<{ left: number; top: number; right: number; bottom: number }> = [];
+    for (const id of selectedIds) {
+      const element = stage.querySelector<HTMLElement>(
+        `.react-flow__node[data-id="${CSS.escape(id)}"]`,
+      );
+      if (!element) continue;
+      // Only measure this node's own media card; never descend into a group's children.
+      const nodeElement = element.querySelector<HTMLElement>(':scope > .node');
+      const media = nodeElement?.querySelector<HTMLElement>(':scope > .node__body > .node__media');
+      const rect = (media ?? element).getBoundingClientRect();
+      // Labels of media cards and group titles sit above the frame: include their real box.
+      const head = nodeElement?.querySelector<HTMLElement>(':scope > .node__head, :scope > .node-group__head');
+      const headRect = head && head.offsetParent ? head.getBoundingClientRect() : null;
+      const top = headRect && headRect.height > 0 ? Math.min(rect.top, headRect.top) : rect.top;
+      rects.push({
+        left: rect.left - stageRect.left,
+        top: top - stageRect.top,
+        right: rect.right - stageRect.left,
+        bottom: rect.bottom - stageRect.top,
+      });
+    }
+    if (rects.length < 2) return null;
+    // Padding scales with zoom; the sides get more room than top and bottom so the
+    // box does not sit tight against the cards' left and right edges.
+    const pad = Math.min(14, Math.max(6, 10 * zoom));
+    const padX = Math.min(36, Math.max(16, 26 * zoom));
+    const left = Math.min(...rects.map((rect) => rect.left));
+    const top = Math.min(...rects.map((rect) => rect.top));
+    const right = Math.max(...rects.map((rect) => rect.right));
+    const bottom = Math.max(...rects.map((rect) => rect.bottom));
+    return {
+      left: left - padX,
+      top: top - pad,
+      width: right - left + padX * 2,
+      height: bottom - top + pad * 2,
+      count: rects.length,
+    };
+  })();
 
   // Reactions, comment pins and the new-comment box all drag the same way: grab, move past 4px, drop.
   const beginPinDrag = (
@@ -936,8 +1136,16 @@ function EditorCanvas() {
           closeDetails();
         }}
         ref={stageRef}
-        onPointerDownCapture={() => {
+        onPointerDownCapture={(event) => {
           ignoreSelectionRef.current = false;
+          const target = event.target as Element | null;
+          const active = document.activeElement;
+          if (
+            active instanceof HTMLElement &&
+            !target?.closest?.('input, textarea, [contenteditable="true"]')
+          ) {
+            active.blur();
+          }
         }}
         onDragEnter={(event) => {
           event.preventDefault();
@@ -961,7 +1169,7 @@ function EditorCanvas() {
         onDrop={(event) => void handleDrop(event)}
       >
         <ReactFlow
-          nodes={doc.nodes}
+          nodes={doc.nodes.map(withIntrinsicHeight)}
           edges={renderedEdges}
           nodeTypes={nodeTypes}
           onNodesChange={onNodesChange}
@@ -1012,9 +1220,10 @@ function EditorCanvas() {
             }
             if (event.metaKey || event.ctrlKey || event.shiftKey) return;
             if ((event.target as Element | null)?.closest?.('textarea, input, [contenteditable="true"]')) return;
-            if (node.data.kind === 'model') {
+            if (node.data.kind === 'model' && !node.data.outputUrl) {
               openDetails(node.id);
             } else {
+              // Media cards keep the canvas clean: select for the banner rather than opening a panel.
               setSelected(node.id);
               closeDetails();
             }
@@ -1069,15 +1278,125 @@ function EditorCanvas() {
           }}
           onSelectionChange={(params) => {
             if (ignoreSelectionRef.current) return;
-            if (typeof document !== 'undefined' && document.activeElement?.closest?.('textarea, input, [contenteditable="true"]')) return;
-            if (params.nodes.length) setSelectedIds(params.nodes.map((node) => node.id));
+            const active = typeof document !== 'undefined' ? document.activeElement : null;
+            if (active?.closest?.('.node textarea, .node input, .inspector textarea, .inspector input, [contenteditable="true"]')) return;
+            setSelectedIds(params.nodes.map((node) => node.id));
           }}
           onNodeDragStart={(_event, node, nodes) => {
             snapshotHistory('drag');
             setDragging(true);
+            setAlignmentGuides(null);
             markNodesTouched((nodes ?? [node]).map((item) => item.id));
           }}
-          onNodeDragStop={() => setDragging(false)}
+          onNodeDrag={(_event, node, nodes) => {
+            if (!doc) return;
+            const dragged = nodes?.length ? nodes : [node];
+            const draggedIds = new Set(dragged.map((item) => item.id));
+            const liveById = new Map(dragged.map((item) => [item.id, item]));
+            const liveNodes = doc.nodes.map((item) => {
+              const live = liveById.get(item.id);
+              return live
+                ? { ...item, position: live.position, measured: live.measured ?? item.measured }
+                : item;
+            });
+            const boxes = nodeBoxes(liveNodes);
+            const current = boxes.get(node.id);
+            if (!current || !current.w || !current.h) {
+              setAlignmentGuides(null);
+              return;
+            }
+            // A dragged group carries its children; do not align against the moving contents.
+            const descendants = new Set<string>();
+            if (node.data.kind === 'group') {
+              const parentById = new Map(liveNodes.map((item) => [item.id, item.parentId]));
+              for (const item of liveNodes) {
+                let parentId = item.parentId;
+                let depth = 0;
+                while (parentId && depth < 16) {
+                  if (parentId === node.id) {
+                    descendants.add(item.id);
+                    break;
+                  }
+                  parentId = parentById.get(parentId);
+                  depth += 1;
+                }
+              }
+            }
+            const threshold = 7 / Math.max(zoom, 0.05);
+            const xAnchors = [current.x, current.x + current.w / 2, current.x + current.w];
+            const yAnchors = [current.y, current.y + current.h / 2, current.y + current.h];
+            let bestX: { line: number; distance: number } | null = null;
+            let bestY: { line: number; distance: number } | null = null;
+            for (const box of boxes.values()) {
+              if (draggedIds.has(box.id) || descendants.has(box.id) || !box.w || !box.h) continue;
+              const targetXs = [box.x, box.x + box.w / 2, box.x + box.w];
+              const targetYs = [box.y, box.y + box.h / 2, box.y + box.h];
+              for (const anchor of xAnchors) {
+                for (const target of targetXs) {
+                  const distance = target - anchor;
+                  if (Math.abs(distance) <= threshold && (!bestX || Math.abs(distance) < Math.abs(bestX.distance))) {
+                    bestX = { line: target, distance };
+                  }
+                }
+              }
+              for (const anchor of yAnchors) {
+                for (const target of targetYs) {
+                  const distance = target - anchor;
+                  if (Math.abs(distance) <= threshold && (!bestY || Math.abs(distance) < Math.abs(bestY.distance))) {
+                    bestY = { line: target, distance };
+                  }
+                }
+              }
+            }
+            if (!bestX && !bestY) {
+              alignmentSnapRef.current = null;
+              setAlignmentGuides(null);
+              return;
+            }
+            alignmentSnapRef.current = {
+              id: node.id,
+              dx: bestX?.distance ?? 0,
+              dy: bestY?.distance ?? 0,
+            };
+            // A guide should mean the node is actually aligned; snap into it while dragging.
+            const snapX = bestX?.distance ?? 0;
+            const snapY = bestY?.distance ?? 0;
+            if (Math.abs(snapX) > 0.01 || Math.abs(snapY) > 0.01) {
+              onNodesChange([
+                {
+                  type: 'position',
+                  id: node.id,
+                  dragging: true,
+                  position: {
+                    x: node.position.x + snapX,
+                    y: node.position.y + snapY,
+                  },
+                },
+              ]);
+            }
+            setAlignmentGuides({
+              x: bestX ? bestX.line * zoom + viewX : null,
+              y: bestY ? bestY.line * zoom + viewY : null,
+            });
+          }}
+          onNodeDragStop={(_event, node) => {
+            setDragging(false);
+            setAlignmentGuides(null);
+            const snap = alignmentSnapRef.current;
+            alignmentSnapRef.current = null;
+            if (snap?.id === node.id && (Math.abs(snap.dx) > 0.01 || Math.abs(snap.dy) > 0.01)) {
+              onNodesChange([
+                {
+                  type: 'position',
+                  id: node.id,
+                  dragging: false,
+                  position: { x: node.position.x + snap.dx, y: node.position.y + snap.dy },
+                },
+              ]);
+            }
+            detachNodeFromGroupIfOutside(node.id);
+            attachNodeToGroupIfInside(node.id);
+          }}
           defaultEdgeOptions={defaultEdgeOptions}
           connectionLineType={ConnectionLineType.Bezier}
           connectionLineStyle={{ stroke: accent.soft, strokeWidth: 1.5, strokeDasharray: '5 5' }}
@@ -1092,17 +1411,19 @@ function EditorCanvas() {
           zoomOnScroll={false}
           zoomOnPinch
           selectionOnDrag={tool === 'select'}
+          selectionMode={SelectionMode.Partial}
           nodesDraggable={tool === 'select'}
           autoPanOnNodeFocus={false}
           elementsSelectable
+          multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
           deleteKeyCode={['Backspace', 'Delete']}
           proOptions={{ hideAttribution: true }}
           className="flow"
         >
           <Background
             variant={BackgroundVariant.Dots}
-            gap={22}
-            size={1.15}
+            gap={24}
+            size={1.5 / Math.pow(Math.max(zoom, 1), 1.2)}
             color="var(--grid-dot)"
           />
           <ViewportPortal>
@@ -1262,6 +1583,45 @@ function EditorCanvas() {
             />
           )}
         </ReactFlow>
+        {selectionBounds && (
+          <div
+            className="canvas-selection-bounds"
+            style={{
+              left: selectionBounds.left,
+              top: selectionBounds.top,
+              width: selectionBounds.width,
+              height: selectionBounds.height,
+            }}
+            aria-hidden="true"
+          >
+            <span className="canvas-selection-bounds__corner is-tl" />
+            <span className="canvas-selection-bounds__corner is-tr" />
+            <span className="canvas-selection-bounds__corner is-bl" />
+            <span className="canvas-selection-bounds__corner is-br" />
+          </div>
+        )}
+        {selectionBounds && !primaryHasMedia && (
+          <div className="canvas-selection-banner" role="toolbar" aria-label="Selection actions">
+            <span><strong>{selectedIds.length}</strong> selected</span>
+            <span className="canvas-selection-banner__divider" />
+            <button type="button" onClick={() => groupSelection()}>
+              <Frame size={13} /> Group
+            </button>
+            <button type="button" className="is-quiet" onClick={() => setSelectedIds([])} aria-label="Clear selection">
+              <X size={13} />
+            </button>
+          </div>
+        )}
+        {alignmentGuides && (
+          <div className="canvas-align-guides" aria-hidden="true">
+            {alignmentGuides.x !== null && (
+              <span className="canvas-align-guide canvas-align-guide--v" style={{ left: alignmentGuides.x }} />
+            )}
+            {alignmentGuides.y !== null && (
+              <span className="canvas-align-guide canvas-align-guide--h" style={{ top: alignmentGuides.y }} />
+            )}
+          </div>
+        )}
         {tool === 'reaction' && reactionGhost && (
           <div className="reaction-cursor" style={{ left: reactionGhost.x, top: reactionGhost.y }} aria-hidden="true">{reactionEmoji}</div>
         )}
@@ -1438,9 +1798,24 @@ function EditorCanvas() {
           </div>
 
           <div className="canvas-topbar__right">
+            <div className="topbar-tools" role="group" aria-label="Workspace tools">
             <button
               type="button"
-              className="comfy-status"
+              className={assetsOpen ? 'comfy-status is-assets is-active' : 'comfy-status is-assets'}
+              onClick={() => {
+                setAssetsOpen((value) => !value);
+                setQueueOpen(false);
+                setVersionsOpen(false);
+              }}
+              title="Asset library: everything on this canvas and in your shelf"
+              aria-expanded={assetsOpen}
+            >
+              <FolderOpen size={13} />
+              <span>Assets</span>
+            </button>
+            <button
+              type="button"
+              className={queueOpen ? 'comfy-status is-active' : 'comfy-status'}
               onClick={() => { setQueueOpen((value) => !value); setVersionsOpen(false); setAssetsOpen(false); }}
               title="ComfyUI queue: progress and cancel"
               aria-expanded={queueOpen}
@@ -1460,7 +1835,7 @@ function EditorCanvas() {
             </button>
             <button
               type="button"
-              className="comfy-status"
+              className={guideOpen ? 'comfy-status is-active' : 'comfy-status'}
               onClick={() => setGuideOpen((value) => !value)}
               title="How to write a prompt for each model"
               aria-expanded={guideOpen}
@@ -1468,6 +1843,7 @@ function EditorCanvas() {
               <Lightbulb size={13} />
               <span>Prompt guide</span>
             </button>
+            </div>
             <div className="canvas-action-pill">
               <div className="canvas-account">
                 <button
@@ -1619,7 +1995,7 @@ function EditorCanvas() {
         </div>
 
 
-        {selectedId && selectedNode && (selectedNode.data.kind !== 'model' || detailNodeId === selectedId) && (
+        {selectedId && selectedNode && selectedNode.data.kind !== 'reference' && selectedNode.data.kind !== 'output' && selectedNode.data.kind !== 'group' && (selectedNode.data.kind !== 'model' || detailNodeId === selectedId) && (
           <div className={`floating-inspector ${selectedNode?.data.kind === 'model' ? 'floating-inspector--generation' : ''}`}>
             <button
               className="floating-inspector__close"
@@ -1653,8 +2029,11 @@ function EditorCanvas() {
 
         {assetsOpen && (
           <AssetsPanel
-            onUse={(asset) => addAssetToCanvas(asset)}
             onClose={() => setAssetsOpen(false)}
+            onDuplicate={duplicateAssets}
+            onConnect={connectAssets}
+            onAddToChat={() => showToast('Adding assets to chat is coming soon')}
+            onFocusNode={focusAssetNode}
           />
         )}
 

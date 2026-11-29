@@ -18,10 +18,10 @@ function loadImage(url: string): Promise<HTMLImageElement> {
 
 /**
  * Normalizes a dropped/uploaded image to a data URL that survives localStorage.
- * Large photos are resized to maxDimension and encoded as WebP.
+ * Large photos are resized to a high-resolution maxDimension and encoded as WebP.
  * Small files keep their original bytes.
  */
-export async function fileToDataUrl(file: File, maxDimension = 1600): Promise<string> {
+export async function fileToDataUrl(file: File, maxDimension = 2560): Promise<string> {
   if (!file.type.startsWith('image/')) {
     throw new Error('Use a PNG, JPG or WebP image');
   }
@@ -43,12 +43,19 @@ export async function fileToDataUrl(file: File, maxDimension = 1600): Promise<st
     const context = canvas.getContext('2d');
     if (!context) throw new Error('Canvas is not available in this browser');
     context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/webp', 0.88);
-    if (dataUrl.length > 3_000_000) {
+    const dataUrl = canvas.toDataURL('image/webp', 0.92);
+    if (dataUrl.length > 4_000_000) {
       throw new Error('Image is still too large after resizing — try a smaller file');
     }
     return dataUrl;
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+/** Natural width / height of an image URL, used to keep uploads in proportion. */
+export function imageAspect(url: string): Promise<number | undefined> {
+  return loadImage(url)
+    .then((image) => (image.naturalHeight ? image.naturalWidth / image.naturalHeight : undefined))
+    .catch(() => undefined);
 }
